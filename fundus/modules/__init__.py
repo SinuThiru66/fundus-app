@@ -1,4 +1,4 @@
-"""Fundus modules (0.3.1 WP-3): the optional areas – research, media, cloud – with one registry.
+"""Fundus modules (0.3.1 WP-3): the optional areas – research, media, cloud, app (0.3.7) – with one registry.
 
 An installation registers only the MCP tools and REST routes of the modules it uses: `fundus/admin.py` (portal) and
 `fundus/mcp_server.py` (server) decide per module from the settings `module_research` / `module_media` / `module_cloud`
@@ -20,7 +20,7 @@ class Route:
 
 @dataclass(frozen=True)
 class Module:
-    name: str                    # 'research' | 'media' | 'cloud'
+    name: str                    # 'research' | 'media' | 'cloud' | 'app'
     label: str                   # German, e.g. 'Forschung'
     tools: Callable[[], list]    # returns the MCP tool functions (lazy, avoids import cycles)
     routes: Callable[[], list[Route]]
@@ -32,8 +32,8 @@ def all_modules() -> list[Module]:
     # importing fundus.mcp_server first guarantees it loads completely (its tail binds the moved tools); the module
     # files import it back at their first line, which is safe once it is fully in sys.modules.
     from fundus import mcp_server  # noqa: F401
-    from fundus.modules import research, media, cloud
-    return [research.MODULE, media.MODULE, cloud.MODULE]
+    from fundus.modules import research, media, cloud, app
+    return [research.MODULE, media.MODULE, cloud.MODULE, app.MODULE]
 
 
 def mode(name) -> str:

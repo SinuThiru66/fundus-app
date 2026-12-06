@@ -18,6 +18,39 @@ service cloud.firestore {
     // writing additionally needs a reviewer who has not finished (all slides reviewed → read-only)
     function writer(r) { return member(r) && acc(claim().hash).get('finished', false) != true; }
     function textOk(t, n) { return t is string && t.size() <= n; }
+    // what a check judges: {kind: 'document' | 'number' | <data kind>, id: '<id>'} (review-app/public/app.js); anything
+    // else would stop review_sync's pull (security review Dec 2026)
+    function targetOk(t) {
+      return t is map && t.keys().hasOnly(['kind', 'id']) && t.keys().hasAll(['kind', 'id'])
+        && t.kind is string && t.kind.size() >= 1 && t.kind.size() <= 20 && t.id is string && t.id.size() >= 1 && t.id.size() <= 40;
+    }
+    // "Folie durchgesehen": slide positions (whole numbers below 10,000), at most 500. join() turns the numbers into text;
+    // the split count stops a "," inside one string from posing as several entries.
+    function positionsOk(l) {
+      return l is list && l.size() <= 500 && (l.size() == 0 || (l.join(',').size() <= 2500
+        && l.join(',').split(',').size() == l.size() && l.join(',').matches('[0-9]{1,4}(,[0-9]{1,4})*')));
+    }
+    // A mark on the slide (review-kit shapes, coordinates relative to the slide, 0–1). Exactly the keys of one tool, numbers only.
+    // The multi-stroke pen cannot be stored as a list of lists (Firestore has no nested arrays): each stroke is one string
+    // "x1,y1,x2,y2,…" whose values must be 0–1 with at most 3 decimals. At most 20 strokes and 24,000 characters in total
+    // (≈ 4,000 coordinates, the review-kit's clampShape limit), so a shape stays below 25 KB.
+    // Each stroke holds whole x,y pairs: join() also turns numbers into text, and a bare number never contains a comma, so
+    // a list of numbers fails the pattern. The split count stops a ";" inside one string from posing as extra strokes.
+    function coord(v) { return v is number && v >= 0 && v <= 1; }
+    function strokesOk(l) {
+      return l is list && l.size() >= 1 && l.size() <= 20 && l.join(';').size() <= 24000
+        && l.join(';').split(';').size() == l.size()
+        && l.join(';').matches('(0([.][0-9]{1,3})?|1([.]0{1,3})?),(0([.][0-9]{1,3})?|1([.]0{1,3})?)(,(0([.][0-9]{1,3})?|1([.]0{1,3})?),(0([.][0-9]{1,3})?|1([.]0{1,3})?))*(;(0([.][0-9]{1,3})?|1([.]0{1,3})?),(0([.][0-9]{1,3})?|1([.]0{1,3})?)(,(0([.][0-9]{1,3})?|1([.]0{1,3})?),(0([.][0-9]{1,3})?|1([.]0{1,3})?))*)*');
+    }
+    function shapeOk(s) {
+      return s is map && s.keys().hasAll(['tool']) && (
+        (s.tool in ['rect', 'ellipse'] && s.keys().hasOnly(['tool', 'x', 'y', 'w', 'h']) && s.keys().hasAll(['x', 'y', 'w', 'h'])
+          && coord(s.x) && coord(s.y) && coord(s.w) && coord(s.h))
+        || (s.tool == 'arrow' && s.keys().hasOnly(['tool', 'x1', 'y1', 'x2', 'y2']) && s.keys().hasAll(['x1', 'y1', 'x2', 'y2'])
+          && coord(s.x1) && coord(s.y1) && coord(s.x2) && coord(s.y2))
+        || (s.tool == 'text' && s.keys().hasOnly(['tool', 'x', 'y']) && s.keys().hasAll(['x', 'y']) && coord(s.x) && coord(s.y))
+        || (s.tool == 'pen' && s.keys().hasOnly(['tool', 'strokes']) && s.keys().hasAll(['strokes']) && strokesOk(s.strokes)));
+    }
 
     match /access/{h} {
       allow get: if request.auth != null;
@@ -41,7 +74,7 @@ service cloud.firestore {
         allow read: if member(r);
         allow create, update: if writer(r) && p == claim().reviewer
           && request.resource.data.keys().hasOnly(['slides', 'updated'])
-          && request.resource.data.slides is list && request.resource.data.slides.size() <= 500
+          && positionsOk(request.resource.data.slides)
           && request.resource.data.updated == request.time;
       }
       match /items/{i} {
@@ -49,8 +82,10 @@ service cloud.firestore {
         allow create: if writer(r)
           && request.resource.data.keys().hasAll(['slide', 'exhibit', 'version', 'kind', 'text', 'author', 'authorName', 'created', 'synced'])
           && request.resource.data.keys().hasOnly(['slide', 'exhibit', 'version', 'kind', 'text', 'author', 'authorName', 'created',
-                                                   'synced', 'shape', 'verdict', 'target', 'note', 'aspect'])
+                                                   'synced', 'shape', 'verdict', 'target', 'note', 'aspect', 'weight'])
           && request.resource.data.author == claim().reviewer
+          // the name shown with the item is the one Fundus gave the link, not one the reviewer chooses
+          && request.resource.data.authorName == acc(claim().hash).name
           && request.resource.data.synced == false
           && request.resource.data.created == request.time
           && request.resource.data.kind in ['comment', 'shape', 'check']
@@ -60,10 +95,19 @@ service cloud.firestore {
           && (!('note' in request.resource.data) || textOk(request.resource.data.note, 2000))
           && (!('verdict' in request.resource.data) || request.resource.data.verdict in ['ok', 'doubt', 'wrong'])
           && (!('aspect' in request.resource.data) || request.resource.data.aspect in ['usage', 'source'])
+          && (!('weight' in request.resource.data) || request.resource.data.weight in ['error', 'suggestion'])
+          && (!('shape' in request.resource.data) || shapeOk(request.resource.data.shape))
+          && (!('target' in request.resource.data) || targetOk(request.resource.data.target))
+          && (request.resource.data.kind != 'shape' || 'shape' in request.resource.data)
           && (request.resource.data.kind != 'check' || ('verdict' in request.resource.data && 'target' in request.resource.data));
         allow update: if writer(r)
           && resource.data.author == claim().reviewer && resource.data.synced == false
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['text', 'note', 'verdict', 'shape']);
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['text', 'note', 'verdict', 'shape'])
+          && textOk(request.resource.data.text, 4000)
+          && (!('note' in request.resource.data) || textOk(request.resource.data.note, 2000))
+          && (!('verdict' in request.resource.data) || request.resource.data.verdict in ['ok', 'doubt', 'wrong'])
+          && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['shape'])
+              || !('shape' in request.resource.data) || shapeOk(request.resource.data.shape));
         allow delete: if writer(r) && resource.data.author == claim().reviewer && resource.data.synced == false;
       }
     }
@@ -83,16 +127,20 @@ service cloud.firestore {
       return (!('kem_pk' in d) || b64(d.kem_pk, 1700)) && (!('dsa_pk' in d) || b64(d.dsa_pk, 2700))
         && (!('pq_binding' in d) || b64(d.pq_binding, 6000)) && (!('fingerprint_pq' in d) || b64(d.fingerprint_pq, 120));
     }
-    // own account record: public keys, private keys wrapped with the password key and the recovery key, kdf parameters
+    // own account record: public keys, private keys wrapped with the password key and the recovery key, kdf parameters,
+    // the PQ seeds wrapped with the password key (wrapped_pq_pw)
     match /cloud_users/{uid} {
       allow get, delete: if pw() && request.auth.uid == uid;
       allow create, update: if pw() && request.auth.uid == uid
         && request.resource.data.keys().hasOnly(['email', 'box_pk', 'sign_pk', 'fingerprint', 'wrapped_pw', 'wrapped_recovery',
                                                  'kdf', 'created', 'app', 'kem_pk', 'dsa_pk', 'pq_binding', 'fingerprint_pq',
-                                                 'wrapped_pq'])
+                                                 'wrapped_pq_pw'])
         && request.resource.data.email == request.auth.token.email
         && pubKeys(request.resource.data) && pqKeys(request.resource.data)
-        && (!('wrapped_pq' in request.resource.data) || b64(request.resource.data.wrapped_pq, 1000))
+        // PQ seeds only in format 2 (wrapped under the password key, 0.3.7.2); the format-1 field wrapped_pq (wrapped
+        // under the X25519 secret key, finding M3) can no longer be written – a record that still has it only accepts a
+        // write that removes it (the PQ key rotation in fundus/cloud.py connect)
+        && (!('wrapped_pq_pw' in request.resource.data) || b64(request.resource.data.wrapped_pq_pw, 1500))
         && b64(request.resource.data.wrapped_pw, 1000) && b64(request.resource.data.wrapped_recovery, 1000)
         && request.resource.data.kdf is map;
     }
@@ -147,8 +195,9 @@ service cloud.firestore {
     function soon(ts) {       // client time within 5 minutes of the server time
       return ts is timestamp && ts > request.time - duration.value(5, 'm') && ts < request.time + duration.value(5, 'm');
     }
-    function lockOk(l) {      // a new lock in the caller's name, at most 2 hours ahead
+    function lockOk(l) {      // a new lock in the caller's name (uid and sign-in email), at most 2 hours ahead
       return l is map && l.keys().hasOnly(['uid', 'email', 'since', 'expires']) && l.uid == request.auth.uid
+        && l.email == request.auth.token.email
         && l.expires is timestamp && l.expires > request.time && l.expires <= request.time + duration.value(125, 'm');
     }
     function lockFree(t, l) { return l == null || l.expires < request.time || !(l.uid in team(t).members); }
@@ -160,8 +209,10 @@ service cloud.firestore {
     function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
 
     match /cloud_teams/{t} {
+      // an invitee reads the team only while its invitation is open (not after accepting, declining or being removed)
       allow get: if isMember(t)
-        || (pw() && exists(/databases/$(database)/documents/cloud_team_invites/$(t + '_' + request.auth.uid)));
+        || (pw() && exists(/databases/$(database)/documents/cloud_team_invites/$(t + '_' + request.auth.uid))
+          && inv(t, request.auth.uid).state == 'open');
       allow create: if pw()
         && request.resource.data.keys().hasOnly(['owner_uid', 'members', 'epoch', 'created', 'keys', 'meta_enc', 'members_sig'])
         && request.resource.data.owner_uid == request.auth.uid
@@ -253,6 +304,8 @@ service cloud.firestore {
           && request.resource.data.keys().hasOnly(['kind', 'gid', 'uid', 'at', 'detail_enc'])
           && request.resource.data.kind in ['checkin', 'lock', 'release', 'delete', 'member', 'media']
           && request.resource.data.uid == request.auth.uid && soon(request.resource.data.at)
+          && (!('gid' in request.resource.data) || request.resource.data.gid == null
+              || (request.resource.data.gid is string && request.resource.data.gid.size() <= 100))
           && (!('detail_enc' in request.resource.data) || b64(request.resource.data.detail_enc, 4000));
         allow delete: if pw() && team(t).owner_uid == request.auth.uid;
       }

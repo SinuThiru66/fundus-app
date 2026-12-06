@@ -195,7 +195,7 @@ def test_pins_today_modules_setup(files, store):
     t = today.today(store, hours=48)
     assert set(t) >= {"decisions", "activity", "attention", "headline"} and t["attention"]["stale_days"] == 14
     m = admin.modules(store)
-    assert m == {"research": False, "media": False, "cloud": False}
+    assert m == {"research": False, "media": False, "cloud": False, "app": False}
     admin.save({"module_media": "on"})
     assert admin.modules(store)["media"] is True
     s = admin.setup_state(store)

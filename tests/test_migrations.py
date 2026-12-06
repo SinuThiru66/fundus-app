@@ -20,7 +20,9 @@ def _schema_tables() -> set[str]:
 def test_fresh_database_is_migrated(tmp_path):
     st = Store(tmp_path / "t.sqlite")
     assert migrations.current(st.db) == migrations.LATEST
-    assert st.migration["applied"] == ["baseline-0.3.0", "schema-sql-refresh", "teams-0.3.5"]
+    assert st.migration["applied"] == ["baseline-0.3.0", "schema-sql-refresh", "teams-0.3.5",
+                                     "self-review-0.3.6", "app-device",
+                                     "sequence-label-default", "exhibit-speaker-notes"]
     assert st.migration["to"] == migrations.LATEST
     assert st.migration["backup"] is None                      # a fresh (empty) database needs no backup
     have = {r[0] for r in st.db.execute("SELECT name FROM sqlite_master")}
@@ -94,7 +96,7 @@ def test_baseline_migration_is_idempotent(tmp_path):
     st.db.execute("PRAGMA user_version = 0")                   # and once more through migrate()
     st.db.commit()
     res = migrations.migrate(st.db, p, log=lambda m: None)
-    assert res["to"] == migrations.LATEST and len(res["applied"]) == 3
+    assert res["to"] == migrations.LATEST and len(res["applied"]) == migrations.LATEST
     assert st.db.execute("SELECT count(*) FROM vocab").fetchone()[0] == vocab_n
     st.close()
 
@@ -113,7 +115,9 @@ def test_cli_db_status_and_migrate(tmp_path, capsys):
     out = json.loads(capsys.readouterr().out)
     assert out["file"] == str(p) and out["bytes"] > 0
     assert out["schema_version"] == 0 and out["latest"] == migrations.LATEST
-    assert [m["name"] for m in out["pending"]] == ["baseline-0.3.0", "schema-sql-refresh", "teams-0.3.5"]
+    assert [m["name"] for m in out["pending"]] == ["baseline-0.3.0", "schema-sql-refresh", "teams-0.3.5",
+                                     "self-review-0.3.6", "app-device",
+                                     "sequence-label-default", "exhibit-speaker-notes"]
     assert out["last_backup"] is None
     assert cli.main(["--db", str(p), "db", "migrate"]) == 0
     capsys.readouterr()
@@ -153,3 +157,58 @@ def test_cli_db_backup_and_restore(tmp_path, capsys):
     assert con.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0] == "1"
     con.close()
     assert list(tmp_path.glob("backup-before-restore-*.sqlite"))     # the current database was backed up first
+
+def test_migration_4_rebuilds_feedback_and_keeps_rows(tmp_path):
+    """A v3 database (old feedback table without scope) gets review.mode/self_pos, review_self_progress and a feedback
+    table that allows set notes – ids, rows and item_check links stay."""
+    p = tmp_path / "t.sqlite"
+    st = Store(p)
+    db = st.db
+    db.execute("PRAGMA foreign_keys = OFF")
+    db.execute("DROP TABLE feedback")    # recreate the 0.3.5 shape
+    db.execute("""CREATE TABLE feedback (id INTEGER PRIMARY KEY, review_id INTEGER REFERENCES review(id) ON DELETE SET NULL,
+        exhibit_id INTEGER NOT NULL REFERENCES exhibit(id) ON DELETE CASCADE, version INTEGER NOT NULL,
+        source TEXT NOT NULL, text TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open'
+        CHECK (status IN ('open','in_progress','incorporated','answered','rejected','decision')),
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
+    db.execute("INSERT INTO exhibit_set(id, project, slug, title) VALUES (1, 'p', 'main', 'Main')")
+    db.execute("INSERT INTO exhibit(id, project, set_id, slug, title) VALUES (7, 'p', 1, 's', 'S')")
+    db.execute("INSERT INTO feedback(id, exhibit_id, version, source, text) VALUES (41, 7, 1, 'owner', 'zu hell')")
+    db.execute("INSERT INTO reviewer(id, kind, last_name) VALUES (1, 'ai', 'g')")
+    db.execute("INSERT INTO item_check(target_kind, target_id, reviewer_id, verdict, feedback_id) "
+               "VALUES ('document', '1', 1, 'ok', 41)")
+    db.commit()
+    migrations._self_review_036(db)
+    cols = [r[1] for r in db.execute("PRAGMA table_info(feedback)")]
+    assert "scope" in cols
+    assert db.execute("SELECT text, scope FROM feedback WHERE id = 41").fetchone()[:] == ("zu hell", "slide")
+    assert db.execute("SELECT feedback_id FROM item_check").fetchone()[0] == 41
+    assert {"mode", "self_pos"} <= {r[1] for r in db.execute("PRAGMA table_info(review)")}
+    db.execute("INSERT INTO review(id, project, title, scope, mode) VALUES (3, 'p', 'R', 'set', 'self')")
+    db.execute("INSERT INTO feedback(review_id, exhibit_id, version, source, text, scope, status) "
+               "VALUES (3, NULL, 0, 'owner', 'Satz zu lang', 'set', 'withdrawn')")
+    with pytest.raises(sqlite3.IntegrityError):    # a slide note still needs its slide
+        db.execute("INSERT INTO feedback(exhibit_id, version, source, text) VALUES (NULL, 1, 'owner', 'x')")
+    migrations._self_review_036(db)                 # idempotent
+    st.close()
+
+
+def test_migration_5_adds_app_device_and_is_idempotent(tmp_path):
+    """A v4 database (0.3.6, no app_device) gets the device table from migration 5; data stays, a second run is a no-op."""
+    p = tmp_path / "t.sqlite"
+    st = Store(p)
+    with st.batch("t"):
+        q = st.add("quote", {"text": "Bleibt.", "speaker": "Falk"})
+    st.db.execute("DROP TABLE app_device")
+    st.db.execute("PRAGMA user_version = 4")
+    st.db.commit()
+    res = migrations.migrate(st.db, p, log=lambda m: None)
+    assert res["from"] == 4 and res["applied"] == ["app-device", "sequence-label-default", "exhibit-speaker-notes"]
+    cols = {r[1] for r in st.db.execute("PRAGMA table_info(app_device)")}
+    assert {"id", "name", "token_hash", "scope", "created_at", "created_by", "last_seen_at", "revoked_at"} <= cols
+    assert st.db.execute("SELECT text FROM quote WHERE id = ?", (q,)).fetchone()[0] == "Bleibt."
+    migrations._app_device_037(st.db)                 # idempotent
+    st.db.execute("INSERT INTO app_device(name, token_hash) VALUES ('a', 'h')")
+    with pytest.raises(sqlite3.IntegrityError):       # the hash is unique
+        st.db.execute("INSERT INTO app_device(name, token_hash) VALUES ('b', 'h')")
+    st.close()

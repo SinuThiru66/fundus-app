@@ -1,14 +1,21 @@
 /**
- * Kontextmenü (0.3) für Projekt, Foliensatz, Folie und Auswahl: openMenu(anchor, [[label, fn, danger], ['—'], …]).
+ * Kontextmenü (0.3) für Projekt, Foliensatz, Folie und Auswahl: openMenu(anchor, [[label, fn, danger, opts], ['—'], …]).
+ * 0.3.6: { head: 'Selbst-Review' } setzt eine Gruppenüberschrift; opts = { sub, primary, small, kbd } gibt einem Eintrag
+ * eine zweite Zeile (sub), hebt ihn als Hauptpunkt hervor (primary), setzt ihn klein (small) oder zeigt eine Tastenkappe (kbd).
  */
 import { el } from './dom.js';
 
 /** Kleines Kontextmenü an einem Element; schliesst bei Klick daneben oder Esc. */
 export function openMenu(anchor, items) {
   document.querySelector('.ctx-menu')?.remove();
-  const menu = el('div.ctx-menu', { role: 'menu' }, items.filter(Boolean).map(([label, fn, danger]) => {
+  const menu = el('div.ctx-menu', { role: 'menu' }, items.filter(Boolean).map((it) => {
+    if (!Array.isArray(it)) return it.head ? el('div.ctx-menu__head', { role: 'presentation' }, it.head) : null;
+    const [label, fn, danger, opts = {}] = it;
     if (label === '—') return el('div.ctx-menu__sep', { role: 'separator' });
-    const b = el('button.ctx-menu__item', { type: 'button', role: 'menuitem', class: `ctx-menu__item${danger ? ' ctx-menu__item--danger' : ''}` }, label);
+    const cls = `ctx-menu__item${danger ? ' ctx-menu__item--danger' : ''}${opts.primary ? ' ctx-menu__item--primary' : ''}${opts.small ? ' ctx-menu__item--small' : ''}`;
+    const b = el('button.ctx-menu__item', { type: 'button', role: 'menuitem', class: cls },
+      opts.sub || opts.kbd ? el('span.ctx-menu__row', el('span.ctx-menu__main', el('span.ctx-menu__label', label), opts.sub ? el('span.ctx-menu__sub', opts.sub) : null),
+        opts.kbd ? el('kbd.ctx-menu__kbd', opts.kbd) : null) : label);
     b.addEventListener('click', () => { menu.remove(); fn(); });
     return b;
   }));

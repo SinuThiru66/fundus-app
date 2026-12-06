@@ -24,7 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-LATEST = 3          # bump with every new migration
+LATEST = 7          # bump with every new migration
 
 
 @dataclass(frozen=True)
@@ -241,10 +241,88 @@ def _teams_035(db: sqlite3.Connection) -> None:
     db.executescript(_SCHEMA_SQL.read_text())
 
 
+def _self_review_036(db: sqlite3.Connection) -> None:
+    """Migration 4 (0.3.6, self-review): review.mode/self_pos (additive), table review_self_progress, and a rebuild of
+    feedback – exhibit_id may be NULL for a note on the whole set (scope 'set'), new column scope, status 'withdrawn'.
+    The rebuild keeps ids and all rows; foreign keys are off only during the rebuild so that dropping the old table does
+    not touch item_check.feedback_id (SQLite table-rebuild procedure). Idempotent."""
+    cols = set(_columns(db, "review"))
+    if "mode" not in cols:
+        db.execute("ALTER TABLE review ADD COLUMN mode TEXT NOT NULL DEFAULT 'external' CHECK (mode IN ('external','self'))")
+    if "self_pos" not in cols:
+        db.execute("ALTER TABLE review ADD COLUMN self_pos INTEGER")
+    m = re.search(r"(CREATE TABLE IF NOT EXISTS review_self_progress \(.*?\n\);)", _SCHEMA_SQL.read_text(), re.S)
+    if not m:
+        raise RuntimeError("schema.sql: review_self_progress not found")
+    db.execute(m.group(1))
+    if "scope" in set(_columns(db, "feedback")):
+        return
+    m = re.search(r"CREATE TABLE IF NOT EXISTS feedback \((.*?)\n\);", _SCHEMA_SQL.read_text(), re.S)
+    if not m or "scope" not in m.group(1):
+        raise RuntimeError("schema.sql: feedback table definition with scope not found")
+    old = _columns(db, "feedback")
+    db.commit()
+    db.execute("PRAGMA foreign_keys = OFF")
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            if "scope" not in set(_columns(db, "feedback")):
+                db.execute("CREATE TABLE feedback_new (" + m.group(1) + "\n)")
+                cl = ", ".join(old)
+                db.execute(f"INSERT INTO feedback_new ({cl}) SELECT {cl} FROM feedback")
+                n_old = db.execute("SELECT COUNT(*) FROM feedback").fetchone()[0]
+                n_new = db.execute("SELECT COUNT(*) FROM feedback_new").fetchone()[0]
+                if n_old != n_new:
+                    raise RuntimeError(f"feedback rebuild lost rows ({n_old} → {n_new})")
+                db.execute("DROP TABLE feedback")
+                db.execute("ALTER TABLE feedback_new RENAME TO feedback")
+                db.execute("CREATE INDEX IF NOT EXISTS ix_feedback_exhibit ON feedback(exhibit_id, status)")
+                db.execute("CREATE INDEX IF NOT EXISTS ix_feedback_status ON feedback(status)")
+                bad = db.execute("PRAGMA foreign_key_check(feedback)").fetchall()
+                if bad:
+                    raise RuntimeError(f"feedback rebuild: {len(bad)} foreign key problems")
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+    finally:
+        db.execute("PRAGMA foreign_keys = ON")
+
+
+def _app_device_037(db: sqlite3.Connection) -> None:
+    """Migration 5 (0.3.7, iPhone app): table app_device for device tokens (fundus/devices.py). Idempotent."""
+    m = re.search(r"(CREATE TABLE IF NOT EXISTS app_device \(.*?\n\);)", _SCHEMA_SQL.read_text(), re.S)
+    if not m:
+        raise RuntimeError("schema.sql: app_device not found")
+    db.execute(m.group(1))
+
+
+def _sequence_label_default_037(db: sqlite3.Connection) -> None:
+    """Migration 6 (0.3.7, iPhone app): exhibit_sequence.short_label and .is_default plus the partial unique index
+    (one default deck per slide set). The index lives only here, not in schema.sql (migrations 1–3 run schema.sql
+    before the columns exist). Idempotent."""
+    cols = _columns(db, "exhibit_sequence")
+    if "short_label" not in cols:
+        db.execute("ALTER TABLE exhibit_sequence ADD COLUMN short_label TEXT")
+    if "is_default" not in cols:
+        db.execute("ALTER TABLE exhibit_sequence ADD COLUMN is_default INTEGER NOT NULL DEFAULT 0")
+    db.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_exhibit_sequence_default ON exhibit_sequence(set_id) WHERE is_default = 1")
+
+
+def _exhibit_speaker_notes_037(db: sqlite3.Connection) -> None:
+    """Migration 7 (0.3.7, iPhone app): exhibit.speaker_notes (per slide, not per version). Idempotent."""
+    if "speaker_notes" not in _columns(db, "exhibit"):
+        db.execute("ALTER TABLE exhibit ADD COLUMN speaker_notes TEXT")
+
+
 MIGRATIONS: list[Migration] = [
     Migration(1, "baseline-0.3.0", _baseline_030),
     Migration(2, "schema-sql-refresh", _schema_refresh),
     Migration(3, "teams-0.3.5", _teams_035),
+    Migration(4, "self-review-0.3.6", _self_review_036),
+    Migration(5, "app-device", _app_device_037),
+    Migration(6, "sequence-label-default", _sequence_label_default_037),
+    Migration(7, "exhibit-speaker-notes", _exhibit_speaker_notes_037),
 ]
 
 

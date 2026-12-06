@@ -60,7 +60,7 @@ class FakeFirebase:
     def _touch(self, path):
         self.utime[path] = f"2026-12-05T00:00:00.{next(_tick):06d}Z"
 
-    def __call__(self, method, url, *, body=None, data=None, headers=None, out=None, timeout=120):
+    def __call__(self, method, url, *, body=None, data=None, headers=None, out=None, timeout=120, max_bytes=None):
         self.calls.append((method, url.split("?")[0]))
         u = urllib.parse.urlsplit(url)
         qs = urllib.parse.parse_qs(u.query)
@@ -190,7 +190,8 @@ class FakeFirebase:
             _need(uid == d["from_uid"] or uid in d["to_uids"])
         elif s[0] == "cloud_teams":
             if len(s) == 2:
-                _need(self._member(uid, s[1]) or f"cloud_team_invites/{s[1]}_{uid}" in self.docs)
+                inv = self.docs.get(f"cloud_team_invites/{s[1]}_{uid}")
+                _need(self._member(uid, s[1]) or (inv is not None and inv.get("state") == "open"))
             else:
                 _need(self._member(uid, s[1]))
         elif s[0] == "cloud_team_invites":
@@ -216,6 +217,7 @@ class FakeFirebase:
 
     def _lock_ok(self, uid, lk):
         return (isinstance(lk, dict) and set(lk) <= {"uid", "email", "since", "expires"} and lk.get("uid") == uid
+                and lk.get("email") == self._email(uid)
                 and isinstance(lk.get("expires"), datetime) and self.time() < lk["expires"] <= self.time() + timedelta(minutes=125))
 
     def _lock_free(self, t, lk):
@@ -237,7 +239,8 @@ class FakeFirebase:
         if coll == "cloud_users":
             _need(s[1] == uid)
             _need(set(new) <= {"email", "box_pk", "sign_pk", "fingerprint", "wrapped_pw", "wrapped_recovery", "kdf", "created",
-                               "app", "kem_pk", "dsa_pk", "pq_binding", "fingerprint_pq", "wrapped_pq"}, "cloud_users keys")
+                               "app", "kem_pk", "dsa_pk", "pq_binding", "fingerprint_pq", "wrapped_pq_pw"}, "cloud_users keys")
+            _need(len(new.get("wrapped_pq_pw") or "") <= 1500, "wrapped_pq_pw size")
         elif coll == "cloud_directory":
             _need(new["uid"] == uid and (old is None or old["uid"] == uid))
             _need(set(new) <= {"uid", "box_pk", "sign_pk", "fingerprint", "updated", "kem_pk", "dsa_pk", "pq_binding",
@@ -266,7 +269,8 @@ class FakeFirebase:
                       and self._head_ok(uid, s[1], new["head"], old["head"]["version"] + 1), "media update")
         elif coll == "cloud_teams" and s[2] == "events":
             _need(old is None and self._member(uid, s[1]) and new.get("uid") == uid and self._soon(new.get("at"))
-                  and new.get("kind") in ("checkin", "lock", "release", "delete", "member", "media"), "event")
+                  and new.get("kind") in ("checkin", "lock", "release", "delete", "member", "media")
+                  and (new.get("gid") is None or (isinstance(new["gid"], str) and len(new["gid"]) <= 100)), "event")
         else:
             raise Denied(f"no rule for {path}")
 

@@ -46,6 +46,9 @@ BUCKET = os.environ.get("FUNDUS_CLOUD_BUCKET", fb.BUCKET)
 TTL_DAYS = 30
 MAX_BYTES = 2 * 1024 * 1024 * 1024   # 2 GiB; same limit in review-app/storage.rules and firestore.rules (500 MB until 18 Nov 2026)
 MAX_RECIPIENTS = 20
+# Packages from a sender whose fingerprint has not been confirmed (compared by phone) are fetched automatically only up to
+# this size; bigger ones wait as 'held_unconfirmed' until the contact is confirmed (security review Dec 2026).
+UNCONFIRMED_MAX_BYTES = int(os.environ.get("FUNDUS_CLOUD_UNCONFIRMED_MAX_BYTES", str(50 * 1024 * 1024)))
 POLL_SECONDS = int(os.environ.get("FUNDUS_CLOUD_POLL_SECONDS", "180"))
 ID_TK = "https://identitytoolkit.googleapis.com/v1/accounts:"
 SECURE_TOKEN = "https://securetoken.googleapis.com/v1/token"
@@ -64,9 +67,11 @@ class HttpError(CloudError):
 
 
 # ---------------------------------------------------------------- HTTP (the one place tests replace)
-def http(method: str, url: str, *, body=None, data=None, headers: dict | None = None, out=None, timeout: int = 120):
+def http(method: str, url: str, *, body=None, data=None, headers: dict | None = None, out=None, timeout: int = 120,
+         max_bytes: int | None = None):
     """One request. body → JSON; data: bytes or a file object (then pass Content-Length); out: path to stream the response
-    into. Returns the parsed JSON (or {} / None for out). Raises HttpError with the server's error message."""
+    into (max_bytes: stop with CloudError once more arrives). Returns the parsed JSON (or {} / None for out). Raises
+    HttpError with the server's error message."""
     h = dict(headers or {})
     if body is not None:
         data = json.dumps(body).encode()
@@ -75,8 +80,13 @@ def http(method: str, url: str, *, body=None, data=None, headers: dict | None = 
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             if out is not None:
+                n = 0
                 with open(out, "wb") as f:
-                    shutil.copyfileobj(r, f, 1 << 20)
+                    for chunk in iter(lambda: r.read(1 << 20), b""):
+                        n += len(chunk)
+                        if max_bytes is not None and n > max_bytes:
+                            raise CloudError(f"Download größer als {max_bytes} Bytes – abgebrochen")
+                        f.write(chunk)
                 return None
             raw = r.read()
     except urllib.error.HTTPError as e:
@@ -123,7 +133,8 @@ CREATE TABLE IF NOT EXISTS contact (
 CREATE TABLE IF NOT EXISTS package (
   id TEXT PRIMARY KEY, direction TEXT NOT NULL,          -- 'out' | 'in'
   peer TEXT NOT NULL,                                    -- sender email (in) or JSON list of recipient emails (out)
-  created TEXT, size INTEGER, state TEXT NOT NULL,       -- out: uploading|sent|delivered|expired|failed; in: received|held_key|failed
+  created TEXT, size INTEGER, state TEXT NOT NULL,       -- out: uploading|sent|delivered|expired|failed;
+                                                         -- in: received|held_key|held_unconfirmed|pending|failed
   confirmed INTEGER, title TEXT, slides INTEGER, sent_id INTEGER, received_id INTEGER, error TEXT, attempts INTEGER DEFAULT 0,
   updated TEXT NOT NULL
 );
@@ -322,8 +333,9 @@ class Session:
             http("POST", f"{ST}{BUCKET}/o?name={urllib.parse.quote(name, safe='')}", data=Reader(f), timeout=1800,
                  headers={**self._sh(), "Content-Type": "application/octet-stream", "Content-Length": str(size)})
 
-    def download(self, name: str, dst: Path) -> None:
-        http("GET", self._obj(name) + "?alt=media", headers=self._sh(), out=dst, timeout=1800)
+    def download(self, name: str, dst: Path, max_bytes: int | None = None) -> None:
+        kw = {"max_bytes": max_bytes} if max_bytes is not None else {}
+        http("GET", self._obj(name) + "?alt=media", headers=self._sh(), out=dst, timeout=1800, **kw)
 
     def remove(self, name: str) -> None:
         try:
@@ -347,6 +359,18 @@ def _require(cdir: Path) -> tuple[Session, dict]:
 
 def _ts(dt: datetime) -> datetime:
     return dt.replace(microsecond=0)
+
+
+def _put_account(sess, path: str, data: dict, **kw) -> None:
+    """Write the own account or address-book record. Fundus Cloud answers 403 when the record does not match its rules –
+    in practice an installation older than the rules (e.g. 0.3.5–0.3.7.1 since the PQ format 2 of 0.3.7.2): say so."""
+    try:
+        sess.put(path, data, **kw)
+    except HttpError as e:
+        if e.code == 403:
+            raise CloudError("Fundus Cloud hat die Kontodaten abgelehnt (HTTP 403). Meist ist diese Fundus-Installation "
+                             "älter als die Regeln der Cloud – Fundus aktualisieren und erneut verbinden.") from None
+        raise
 
 
 def connect(cdir, email: str, password: str) -> dict:
@@ -380,30 +404,36 @@ def connect(cdir, email: str, password: str) -> dict:
             created = True
         wrap_key = derived[kdf_ver][1]
         sess = Session.from_auth(cdir, r)
-        rec = sess.get(f"cloud_users/{sess.uid}")
+        rec, rec_ut = sess.get_doc(f"cloud_users/{sess.uid}")
         code = None
+        pq_change = None
         if rec and rec.get("wrapped_pw"):
             ident = cc.unwrap(rec["wrapped_pw"], wrap_key)
             if ident["box_pk"] != rec.get("box_pk") or ident["sign_pk"] != rec.get("sign_pk"):
                 raise CloudError("Kontodaten in der Cloud widersprüchlich (öffentliche Schlüssel passen nicht)")
-            if rec.get("wrapped_pq"):
-                ident = cc.add_pq(ident, pq.unwrap_pq(rec["wrapped_pq"], ident["box_sk"]))
-                if ident["kem_pk"] != rec.get("kem_pk") or ident["dsa_pk"] != rec.get("dsa_pk"):
-                    raise CloudError("Kontodaten in der Cloud widersprüchlich (quantensichere Schlüssel passen nicht)")
-            else:                                  # account from before 0.3.5: add the post-quantum keys once
-                ident = cc.add_pq(ident)
-                sess.put(f"cloud_users/{sess.uid}", _pq_record(ident, sess.uid),
-                         mask=["kem_pk", "dsa_pk", "pq_binding", "fingerprint_pq", "wrapped_pq"])
+            ident, pq_change = _load_pq(rec, ident, wrap_key, sess.uid)
+            if pq_change:
+                # rotate (legacy format 1) or add (account from before 0.3.5): new PQ keys, only format 2 is stored, and
+                # the format-1 field is removed (in the mask, absent from the data → Firestore deletes it). Compare-and-set
+                # on the record so two installations connecting at the same moment cannot publish different keys.
+                try:
+                    _put_account(sess, f"cloud_users/{sess.uid}", _pq_record(ident, sess.uid, wrap_key), update_time=rec_ut,
+                             mask=["kem_pk", "dsa_pk", "pq_binding", "fingerprint_pq", "wrapped_pq_pw", "wrapped_pq"])
+                except HttpError as e:
+                    if e.code in (409, 412) or any(w in (e.message or "") for w in ("FAILED_PRECONDITION", "ABORTED")):
+                        raise CloudError("Kontodaten wurden gerade von einer anderen Installation geändert – bitte erneut "
+                                         "verbinden") from None
+                    raise
         else:
             ident = cc.new_identity()
             code = cc.new_recovery_code()
-            sess.put(f"cloud_users/{sess.uid}", {
+            _put_account(sess, f"cloud_users/{sess.uid}", {
                 "email": email, "box_pk": ident["box_pk"], "sign_pk": ident["sign_pk"], "fingerprint": ident["fingerprint"],
                 "wrapped_pw": cc.wrap(ident, wrap_key), "wrapped_recovery": cc.wrap(ident, cc.recovery_key(code)),
                 "kdf": cc.KDF_VERSIONS[kdf_ver], "created": _ts(datetime.now(timezone.utc)), "app": "fundus",
-                **_pq_record(ident, sess.uid)})
-        pqr = _pq_record(ident, sess.uid)
-        sess.put(f"cloud_directory/{cc.email_hash(email)}", {
+                **_pq_record(ident, sess.uid, wrap_key)})
+        pqr = _pq_record(ident, sess.uid, wrap_key)
+        _put_account(sess, f"cloud_directory/{cc.email_hash(email)}", {
             "uid": sess.uid, "box_pk": ident["box_pk"], "sign_pk": ident["sign_pk"], "fingerprint": ident["fingerprint"],
             **{k: pqr[k] for k in ("kem_pk", "dsa_pk", "pq_binding", "fingerprint_pq")},
             "updated": _ts(datetime.now(timezone.utc))})
@@ -411,6 +441,8 @@ def connect(cdir, email: str, password: str) -> dict:
                                                   "connected_at": _now()})
         _meta(cdir, "last_error", "")
     out = {"connected": True, "created": created, "email": email, "uid": sess.uid, **shown_fingerprints(ident)}
+    if pq_change:
+        out["pq_keys"] = pq_change          # 'rotated' (format 1 replaced) or 'added' (account from before 0.3.5)
     if code:
         out["recovery_code"] = code
     return out
@@ -424,11 +456,50 @@ def shown_fingerprints(ident: dict) -> dict:
     return {"fingerprint": ident["fingerprint"], "post_quantum": False}
 
 
-def _pq_record(ident: dict, uid: str) -> dict:
+def _load_pq(rec: dict, ident: dict, wrap_key: bytes, uid: str) -> tuple[dict, str | None]:
+    """ident with its post-quantum keys from the account record, and what has to be written back:
+    - wrapped_pq_pw (format 2) and no wrapped_pq → keys as stored, nothing to write (None);
+    - a format-1 wrapped_pq (0.3.5–0.3.7.1, wrapped under the X25519 secret key – finding M3) → 'rotated': the old seeds
+      count as exposed, so fresh ML-KEM/ML-DSA keys replace them; the old ML-KEM secret moves to kem_sk_prev so seals made
+      to it before (team epoch keys, packages in flight) still open. The new keys are bound with the unchanged Ed25519
+      key, so contacts take them over without a new phone comparison (_trust);
+    - neither (account from before 0.3.5) → 'added': fresh PQ keys.
+    A record field set to null counts as absent."""
+    def check(k: dict) -> dict:
+        if k["kem_pk"] != rec.get("kem_pk") or k["dsa_pk"] != rec.get("dsa_pk"):
+            raise CloudError("Kontodaten in der Cloud widersprüchlich (quantensichere Schlüssel passen nicht)")
+        return k
+    if rec.get("wrapped_pq_pw"):
+        cur = pq.unwrap_pq_pw(rec["wrapped_pq_pw"], wrap_key, uid)
+        if not rec.get("wrapped_pq"):
+            return {**cc.add_pq(ident, check(cur)), "kem_sk_prev": cur.get("kem_sk_prev") or []}, None
+    else:
+        cur = None
+    if rec.get("wrapped_pq"):
+        try:
+            legacy = pq.legacy_unwrap_pq(rec["wrapped_pq"], ident["box_sk"])
+        except cc.CryptoError:
+            if cur is None:
+                raise
+            legacy = None                    # unreadable leftover next to a valid format-2 copy: rotate away from both
+        if not any(k and (k["kem_pk"], k["dsa_pk"]) == (rec.get("kem_pk"), rec.get("dsa_pk")) for k in (cur, legacy)):
+            check(legacy or cur)                                     # raises: the record's public keys match neither copy
+        prev = ([legacy["kem_sk"]] if legacy else []) + ([cur["kem_sk"]] + (cur.get("kem_sk_prev") or []) if cur else [])
+        new = cc.add_pq(ident)
+        new["kem_sk_prev"] = pq.prev_kem({"kem_sk": new["kem_sk"], "kem_sk_prev": prev})
+        return new, "rotated"
+    return {**cc.add_pq(ident), "kem_sk_prev": []}, "added"
+
+
+def _pq_record(ident: dict, uid: str, wrap_key: bytes) -> dict:
     """Post-quantum fields of the account record: public keys, binding (signed with the classic Ed25519 key), the version-2
-    fingerprint and the PQ seeds wrapped under the X25519 secret key (recoverable exactly like the classic keys)."""
+    fingerprint and the PQ seeds wrapped under the password-derived wrap_key (format 2, pq_crypto.wrap_pq_pw). The old
+    format-1 field wrapped_pq is never written (finding M3).
+    Recovery: a restore flow with the recovery code (not built yet) has the classic keys only – it must give the account
+    fresh PQ keys (cc.add_pq) and publish them with this function under the new password's wrap_key; contacts take them
+    over through the Ed25519 binding."""
     return {"kem_pk": ident["kem_pk"], "dsa_pk": ident["dsa_pk"], "pq_binding": pq.make_binding(ident, uid),
-            "fingerprint_pq": ident["fingerprint_pq"], "wrapped_pq": pq.wrap_pq(ident)}
+            "fingerprint_pq": ident["fingerprint_pq"], "wrapped_pq_pw": pq.wrap_pq_pw(ident, wrap_key, uid)}
 
 
 def disconnect(cdir) -> dict:
@@ -490,6 +561,9 @@ def set_contact(cdir, email: str, action: str) -> dict:
             if row["key_changed_at"]:
                 raise ValueError("Schlüssel geändert: erst den neuen Schlüssel annehmen und die Wörter neu vergleichen")
             con.execute("UPDATE contact SET confirmed_at = ? WHERE email = ?", (_now(), email))
+            # packages held because the sender was not confirmed are picked up with the next poll
+            con.execute("UPDATE package SET state = 'pending', error = NULL WHERE direction = 'in' AND peer = ? "
+                        "AND state = 'held_unconfirmed'", (email,))
         elif action == "unconfirm":
             con.execute("UPDATE contact SET confirmed_at = NULL WHERE email = ?", (email,))
         elif action == "accept_key":
@@ -553,6 +627,10 @@ def _trust(cdir: Path, email: str, d: dict) -> dict:
             # comparison (_directory verified the binding). A contact that once had PQ keys never silently loses them.
             if pq.has_pq(d) and (row["kem_pk"], row["dsa_pk"]) != (d["kem_pk"], d["dsa_pk"]):
                 con.execute("UPDATE contact SET kem_pk = ?, dsa_pk = ? WHERE email = ?", (d["kem_pk"], d["dsa_pk"], email))
+                # a contact that compared the version-2 fingerprint sees the new one after a PQ key rotation (0.3.7.2) –
+                # same trust, as the binding is signed with the known Ed25519 key; the confirmation stays
+                if (row["fp_version"] or 1) == 2 and d.get("fingerprint_pq"):
+                    con.execute("UPDATE contact SET fingerprint = ? WHERE email = ?", (d["fingerprint_pq"], email))
         return dict(con.execute("SELECT * FROM contact WHERE email = ?", (email,)).fetchone())
 
 
@@ -749,22 +827,38 @@ def _receive_one(store, cdir: Path, sess: Session, ident: dict, d: dict) -> dict
     sealed = (d.get("sealed") or {}).get(sess.uid)
     if not sealed:
         raise CloudError("kein Schlüssel für mich im Paket")
+    confirmed = bool(c["confirmed_at"])
+    if not confirmed:
+        size = d.get("size")
+        if not isinstance(size, int) or size > UNCONFIRMED_MAX_BYTES:
+            return _hold_unconfirmed(cdir, entry, pid, sender, size,
+                                     f"Paket von unbestätigtem Absender {sender} ist größer als "
+                                     f"{UNCONFIRMED_MAX_BYTES // (1024 * 1024)} MB – wird erst nach Bestätigung des Kontakts "
+                                     "abgeholt (Fingerabdruck telefonisch vergleichen)")
     tmp = cdir / "tmp" / f"in-{pid}"
     tmp.mkdir(parents=True, exist_ok=True)
     try:
-        sess.download(d["path"], tmp / "package.bin")
+        sess.download(d["path"], tmp / "package.bin", max_bytes=None if confirmed else UNCONFIRMED_MAX_BYTES)
+        if not confirmed and (tmp / "package.bin").stat().st_size > UNCONFIRMED_MAX_BYTES:
+            raise CloudError(f"Paket von unbestätigtem Absender {sender} ist größer als angegeben – verworfen")
         hdr = cc.decrypt_file(tmp / "package.bin", tmp / "package.zip", ident, sealed, contact_pub(c))
         if hdr.get("package_id") != pid or hdr.get("sender_uid") != d.get("from_uid") or sess.uid not in hdr.get("recipients", []) \
                 or cc.norm_email(hdr.get("sender_email") or "") != sender:
             raise cc.CryptoError("Paketkopf passt nicht zum Postfach-Eintrag")
         if hdr.get("kind") == "media":         # a media folder package (fundus.media_share), not slides
+            if not confirmed:
+                # media of an unconfirmed sender would land in the Mediathek right away: wait (the package stays in the
+                # mailbox, nothing is filed) until the contact is confirmed in the portal
+                return _hold_unconfirmed(cdir, entry, pid, sender, d.get("size"),
+                                         f"Medienpaket von unbestätigtem Absender {sender} – wird erst nach Bestätigung des "
+                                         "Kontakts übernommen (Fingerabdruck telefonisch vergleichen)", title=hdr.get("title"))
             from fundus import media_share
-            r = media_share.receive(store, str(tmp / "package.zip"), sender=sender, sender_fingerprint=c["fingerprint"])
+            r = media_share.receive(store, str(tmp / "package.zip"), sender=sender, sender_fingerprint=c["fingerprint"],
+                                    confirmed=confirmed)
         else:
             r = _package().receive(store, str(tmp / "package.zip"), sender=sender, sender_fingerprint=c["fingerprint"])
         sess.put(f"cloud_packages/{pid}", {"picked_up": {sess.uid: datetime.now(timezone.utc).replace(microsecond=0)}},
                  mask=[f"picked_up.`{sess.uid}`"])
-        confirmed = bool(c["confirmed_at"])
         _log(cdir, pid, "in", sender, "received", created=hdr.get("created"), size=hdr.get("size"), confirmed=int(confirmed),
              title=hdr.get("title"), slides=hdr.get("slides"), received_id=(r or {}).get("received_id"), error=None)
         return {**entry, "state": "received", "confirmed": confirmed, "fingerprint": c["fingerprint"],
@@ -772,6 +866,20 @@ def _receive_one(store, cdir: Path, sess: Session, ident: dict, d: dict) -> dict
                 **({} if confirmed else {"warning": f"Absender {sender} ist noch nicht bestätigt (Fingerabdruck telefonisch vergleichen)"})}
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _hold_unconfirmed(cdir: Path, entry: dict, pid: str, sender: str, size, msg: str, title=None) -> dict:
+    """Keep a package of an unconfirmed sender in the mailbox (not picked up, nothing filed); poll skips it until the
+    contact is confirmed (set_contact 'confirm' sets it back to 'pending')."""
+    _log(cdir, pid, "in", sender, "held_unconfirmed", created=_now(), size=size if isinstance(size, int) else None,
+         confirmed=0, title=title, error=msg)
+    return {**entry, "state": "held_unconfirmed", "confirmed": False, "warning": msg}
+
+
+def _contact_confirmed(cdir: Path, email: str) -> bool:
+    with _db(cdir) as con:
+        r = con.execute("SELECT confirmed_at, key_changed_at FROM contact WHERE email = ?", (cc.norm_email(email),)).fetchone()
+    return bool(r and r["confirmed_at"] and not r["key_changed_at"])
 
 
 def poll(store) -> dict:
@@ -793,9 +901,11 @@ def poll(store) -> dict:
             s = seen.get(pid)
             if s and (s["state"] == "received" or (s["state"] == "failed" and s["attempts"] >= 3)):
                 continue
+            if s and s["state"] == "held_unconfirmed" and not _contact_confirmed(cdir, d.get("from_email") or ""):
+                continue                # waits for the confirmation; no new download every poll
             try:
                 r = _receive_one(store, cdir, sess, ident, d)
-                (out["held"] if r["state"] == "held_key" else out["received"]).append(r)
+                (out["held"] if r["state"] in ("held_key", "held_unconfirmed") else out["received"]).append(r)
             except Exception as e:      # noqa: BLE001 – one bad package must not stop the others
                 msg = str(e) if isinstance(e, (CloudError, cc.CryptoError, ValueError, LookupError)) else f"{type(e).__name__}: {e}"
                 _log(cdir, pid, "in", d.get("from_email") or "?", "failed", size=d.get("size"), error=msg[:500], attempt=True)

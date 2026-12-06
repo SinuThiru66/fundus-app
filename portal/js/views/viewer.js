@@ -3,6 +3,8 @@
  * Wischen), Vollbild über den Knopf in der Leiste, das Symbol oben rechts auf der Folie oder Doppelklick.
  * openViewer(list, start) – list: [{ png, preview, title, sub, href, side, lockText }]; side (optional): () => Node für eine Spalte
  * rechts (z. B. Prüfstand, Quellen und Skript einer erhaltenen Folie). lockText (optional): Team-Sperre (0.3.5) als eine Zeile.
+ * selfReview (optional, 0.3.6): () => void – Knopf „Selbst-Review“ in der Leiste startet bzw. setzt ein Selbst-Review an
+ * dieser Folie fort (z. B. selbstreview-start.js startSelfReview({project, slides: [id], at: id})).
  */
 import { el, fullscreenToggle, dialogKeys } from '../lib/dom.js';
 
@@ -22,9 +24,11 @@ export function openViewer(list, start = 0) {
   const stage = el('div.fg-lb__stage', frame);
   const fs = fullscreenToggle(dlg, 'fg-lightbox--full');
   fs.corner(frame, img);
+  const selfB = el('button.btn.btn--small', { type: 'button', title: 'Selbst-Review an dieser Folie', hidden: true }, 'Selbst-Review');
+  selfB.addEventListener('click', () => { const s = list[i]; dlg.close(); s.selfReview?.(); });
   const withSide = list.some((s) => typeof s.side === 'function');
   const side = withSide ? el('aside.fg-lb__side') : null;
-  dlg.append(el('div.fg-lb', el('div.fg-lb__bar', prev, pos, next, cap, lock, el('span.fg-tools__grow'), fs, close),
+  dlg.append(el('div.fg-lb', el('div.fg-lb__bar', prev, pos, next, cap, lock, el('span.fg-tools__grow'), selfB, fs, close),
     withSide ? el('div.fg-lb__main', stage, side) : el('div.fg-lb__main.vw-main', stage)));
   const show = () => {
     const s = list[i];
@@ -37,6 +41,7 @@ export function openViewer(list, start = 0) {
     lock.hidden = !lockText;
     lock.textContent = lockText;
     if (side) side.replaceChildren(typeof s.side === 'function' ? s.side() : '');
+    selfB.hidden = typeof s.selfReview !== 'function';
   };
   const go = (d) => { const j = i + d; if (j >= 0 && j < list.length) { i = j; show(); } };
   prev.addEventListener('click', () => go(-1));

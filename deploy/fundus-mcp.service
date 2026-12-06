@@ -6,6 +6,7 @@ Wants=network-online.target
 StartLimitIntervalSec=0
 
 [Service]
+UMask=0077
 WorkingDirectory=%h/Projects/Software/Fundus
 ExecStart=%h/Projects/Software/Fundus/.venv/bin/python -m fundus.mcp_server --host 127.0.0.1 --port 8010
 # The server waits up to FUNDUS_BIND_WAIT seconds for the Tailscale address (and for the old process to free the port)

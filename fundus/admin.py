@@ -14,6 +14,7 @@ call the endpoints directly – they never change the running configuration.
 from __future__ import annotations
 
 import json
+import re
 import os
 import shutil
 import socket
@@ -52,6 +53,8 @@ GROUPS = [
          "help": "Fotos und Videos der Feldforschung. Automatisch: sichtbar, sobald Medien importiert sind."},
         {"key": "module_cloud", "label": "Modul Fundus Cloud", "kind": "select", "options": _MODULE_OPTIONS,
          "help": "Foliensätze verschlüsselt mit anderen Fundus-Installationen austauschen. Automatisch: sichtbar, sobald verbunden."},
+        {"key": "module_app", "label": "Modul iPhone-App", "kind": "select", "options": _MODULE_OPTIONS,
+         "help": "Schnittstelle für die iPhone-App (Geräte-Schlüssel unter Verwaltung → Geräte). Automatisch: an, sobald ein Gerät angelegt ist."},
     ]},
     {"id": "llm", "title": "Sprachmodell", "lede": "Sprach-, Bild- und Embedding-Modell für Beschreibungen, Fragen, "
      "Verschlagwortung und semantische Suche – lokal (vLLM, Ollama, LM Studio) oder bei einem externen Anbieter mit "
@@ -89,8 +92,8 @@ GROUPS = [
         {"key": "vertex_api_key", "label": "API-Schlüssel", "kind": "secret",
          "help": "Wird nur auf diesem Rechner gespeichert (secrets.json, nur für dich lesbar) und als Header gesendet."},
         {"key": "vertex_api_backend", "label": "API-Schlüssel gehört zu", "kind": "select", "options": _BACKEND_OPTIONS},
-        {"key": "vertex_project", "label": "Google-Cloud-Projekt (Vertex AI)", "kind": "text"},
-        {"key": "vertex_location", "label": "Region (Vertex AI)", "kind": "text", "placeholder": "global",
+        {"key": "vertex_project", "label": "Google-Cloud-Projekt (Vertex AI)", "kind": "text", "pattern": r"[a-z][a-z0-9-]{4,29}"},
+        {"key": "vertex_location", "label": "Region (Vertex AI)", "kind": "text", "placeholder": "global", "pattern": r"[a-z0-9-]{1,40}",
          "help": "Die neuesten Modelle gibt es nur am globalen Endpunkt."},
         {"key": "vertex_key_file", "label": "Dienstkonto-Schlüsseldatei", "kind": "text", "path": True,
          "help": "Pfad auf diesem Rechner. Der Inhalt wird nie angezeigt."},
@@ -101,7 +104,7 @@ GROUPS = [
 ]
 FIELDS = {f["key"]: f for g in GROUPS for f in g["fields"]}
 GENERAL_ENV = {"site_label": ("FUNDUS_SITE_LABEL",), "public_url": ("FUNDUS_PUBLIC_URL",)}
-MODULE_KEYS = ("module_research", "module_media", "module_cloud")
+MODULE_KEYS = ("module_research", "module_media", "module_cloud", "module_app")
 GEMINI_KEYS = {k for k in FIELDS if k.startswith("vertex_")}
 
 
@@ -192,6 +195,8 @@ def _clean(f: dict, raw):
         raise ValueError(f"{label}: ungültiger Wert")
     if k == "select" and v not in {o for o, _ in f["options"]}:
         raise ValueError(f"{label}: unbekannte Auswahl „{v}“")
+    if f.get("pattern") and not re.fullmatch(f["pattern"], v):     # e.g. the Vertex region goes into a host name
+        raise ValueError(f"{label}: ungültiger Wert")
     if k == "url":
         if not v.startswith(("http://", "https://")) or " " in v:
             raise ValueError(f"{label}: Adresse mit http:// oder https:// erwartet")
@@ -324,6 +329,9 @@ def test_llm(draft: dict | None = None, vision: bool = False) -> dict:
     if not s.get("embed_url") or ("url" in d and "embed_url" not in d and follows):
         s["embed_url"] = s["url"]
     s["url"], s["embed_url"] = str(s["url"]).rstrip("/"), str(s["embed_url"]).rstrip("/")
+    saved = config.llm_settings()
+    if "api_key" not in d and (s["url"] != str(saved["url"]).rstrip("/") or s["embed_url"] != str(saved["embed_url"]).rstrip("/")):
+        s["api_key"] = None        # security review 6.12.2026: the stored key only goes to the saved endpoints
     s["enabled"] = config._bool(s["enabled"])
     steps, served = [], []
     is_oa = s["api"] == "openai"

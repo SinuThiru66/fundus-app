@@ -208,6 +208,33 @@ def test_second_package_keeps_copy_caption_but_takes_narrower_rights(tmp_path):
     a.close(); b.close()
 
 
+def test_unconfirmed_sender_gets_narrowest_rights_and_no_confirmed_captions(tmp_path):
+    """Security review Dec 2026: a package of an unconfirmed sender never lands as usable content – consent unknown,
+    usage internal, status new, tags proposed, so neither teaching nor external searches return it."""
+    a, b, ids, inst, wire, sh = _setup_share(tmp_path, usage="publication")
+    for i in ids:
+        photos.update(a, i, {"consent": "yes", "faces": "no"})
+    a.db.execute("UPDATE photo SET status = 'confirmed'")
+    a.db.commit()
+    photos.set_tags(a, ids[0], add=[{"dim": "keyword", "value": "portrait"}])
+    a.db.execute("UPDATE photo_tag SET state = 'confirmed'")
+    a.db.commit()
+    parts = ms.build(a, sh["id"], tmp_path / "out")
+    got = ms.receive(b, parts[0]["path"], sender="mallory@example.invalid", confirmed=False)
+    assert got["new"] == 2 and got["confirmed"] is False
+    rows = b.db.execute("SELECT * FROM photo").fetchall()
+    assert {(r["consent"], r["usage"], r["status"]) for r in rows} == {("unknown", "internal", "new")}
+    assert {r[0] for r in b.db.execute("SELECT state FROM photo_tag")} <= {"proposed"}
+    n_ext = b.db.execute(f"SELECT COUNT(*) FROM photo p WHERE {photos.cleared_sql('external')}").fetchone()[0]
+    n_teach = b.db.execute(f"SELECT COUNT(*) FROM photo p WHERE {photos.cleared_sql('teaching')}").fetchone()[0]
+    assert n_ext == 0 and n_teach == 0
+    # the same package from a confirmed sender keeps the sender's rights
+    c = _store(tmp_path, "c")
+    ms.receive(c, parts[0]["path"], sender="falk@example.invalid")
+    assert {(r["consent"], r["usage"]) for r in c.db.execute("SELECT consent, usage FROM photo")} == {("yes", "publication")}
+    a.close(); b.close(); c.close()
+
+
 def test_dedupe_with_own_photo_takes_stricter_rights_only(tmp_path):
     a, b, ids, inst, wire, sh = _setup_share(tmp_path, usage="internal")
     # the recipient already has the same file as own photo, cleared for publication
@@ -309,8 +336,17 @@ def test_cloud_send_and_poll_media_package(tmp_path, monkeypatch):
     sh = ms.create(a, g, ["anna@example.invalid"], confirm_rights=True)
     r = ms.sync(a, sh["id"])
     assert r["packages"][0]["package_id"]
+    # security review Dec 2026: media of an unconfirmed sender are held in the mailbox, nothing is filed
     polled = cloud.poll(b)
-    assert polled["received"] and not polled["errors"]
+    assert not polled["received"] and polled["held"][0]["state"] == "held_unconfirmed" and not polled["errors"]
+    assert b.db.execute("SELECT COUNT(*) FROM photo").fetchone()[0] == 0
+    pid = r["packages"][0]["package_id"]
+    assert not (f.docs[f"cloud_packages/{pid}"].get("picked_up") or {})
+    n_downloads = len(f.downloads)
+    assert cloud.poll(b)["held"] == [] and len(f.downloads) == n_downloads       # no new download while it waits
+    cloud.set_contact(cloud.cloud_dir(b), "falk@example.invalid", "confirm")
+    polled = cloud.poll(b)
+    assert polled["received"] and not polled["errors"] and polled["received"][0]["confirmed"] is True
     assert b.db.execute("SELECT COUNT(*) FROM photo WHERE received_from = 'falk@example.invalid'").fetchone()[0] == 2
     assert b.db.execute("SELECT title FROM photo_group WHERE received_from IS NOT NULL AND parent_id IS NULL").fetchone()[0] \
         == "Institut – von falk@example.invalid"

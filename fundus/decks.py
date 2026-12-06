@@ -212,6 +212,11 @@ def _brief(row, store: Store | None = None) -> dict:
     if store is not None and _technical(row["title"], row["name"]):
         out["title"] = display_title(store, row)
         out["title_derived"] = True        # no real name stored: rename with fundus_exhibit_deck(action='rename', …)
+    keys = row.keys()
+    if "short_label" in keys:              # 0.3.7 migration 6
+        out["short_label"] = row["short_label"]
+    if "is_default" in keys:
+        out["is_default"] = bool(row["is_default"])
     return out
 
 
@@ -229,6 +234,51 @@ def rename_sequence(store: Store, ref, title: str, project: str | None = None, a
         store.db.execute("UPDATE exhibit_sequence SET title = ?, updated_at = updated_at WHERE id = ?", (title, seq["id"]))
         store.log("exhibit_sequence", seq["id"], "update", {"title": {"old": old, "new": title}})
     return {"deck": seq["id"], "name": seq["name"], "title": title}
+
+
+LABEL_MAX = 24
+
+
+def set_label(store: Store, ref, short_label: str | None, project: str | None = None, actor: str = "exhibits") -> dict:
+    """Set the short label of a deck for the app (≤ 24 characters); empty/None removes it (the app derives one)."""
+    from fundus import locks
+    label = " ".join(str(short_label or "").split()) or None
+    if label and len(label) > LABEL_MAX:
+        raise ValueError(f"short_label: höchstens {LABEL_MAX} Zeichen")
+    seq = get_sequence(store, ref, project)
+    if seq.get("set_id"):
+        locks.guard_set(store, seq["set_id"], f"changing the short label of '{seq['name']}'")
+    old = store.db.execute("SELECT short_label FROM exhibit_sequence WHERE id = ?", (seq["id"],)).fetchone()["short_label"]
+    with store.batch(actor):
+        store.db.execute("UPDATE exhibit_sequence SET short_label = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                         (label, seq["id"]))
+        store.log("exhibit_sequence", seq["id"], "update", {"short_label": {"old": old, "new": label}})
+    return {"deck": seq["id"], "name": seq["name"], "short_label": label}
+
+
+def set_default(store: Store, ref, on: bool, project: str | None = None, actor: str = "exhibits") -> dict:
+    """Mark a deck as its slide set's default deck (the app opens it first); the set's other decks lose the mark.
+    on=False removes the mark (then the newest deck is the default again)."""
+    from fundus import locks
+    if not isinstance(on, bool):
+        raise ValueError("default: true | false")
+    seq = get_sequence(store, ref, project)
+    sid = seq.get("set_id")
+    if not sid:
+        raise ValueError("deck has no slide set")
+    locks.guard_set(store, sid, f"changing the default deck of '{seq['name']}'")
+    others = [r[0] for r in store.db.execute("SELECT id FROM exhibit_sequence WHERE set_id = ? AND id != ? AND is_default = 1",
+                                             (sid, seq["id"]))]
+    with store.batch(actor):
+        # the order matters: the partial unique index allows one marked deck per set at any moment
+        store.db.execute("UPDATE exhibit_sequence SET is_default = 0, updated_at = CURRENT_TIMESTAMP "
+                         "WHERE set_id = ? AND id != ? AND is_default = 1", (sid, seq["id"]))
+        store.db.execute("UPDATE exhibit_sequence SET is_default = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                         (1 if on else 0, seq["id"]))
+        for o in others:
+            store.log("exhibit_sequence", o, "update", {"is_default": {"old": True, "new": False}})
+        store.log("exhibit_sequence", seq["id"], "update", {"is_default": {"old": bool(seq.get("is_default")), "new": on}})
+    return {"deck": seq["id"], "name": seq["name"], "set_id": sid, "default": on}
 
 
 def list_sequences(store: Store, project: str | None = None) -> list[dict]:

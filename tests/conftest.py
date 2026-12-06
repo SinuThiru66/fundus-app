@@ -6,6 +6,11 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 
+def pytest_configure(config):
+    # registered here (not in pyproject.toml): the quick suite runs with -m "not ui"
+    config.addinivalue_line("markers", "ui: browser tests (Playwright, own server on a free port); skip with -m 'not ui'")
+
+
 @pytest.fixture
 def store(tmp_path):
     from fundus import Store

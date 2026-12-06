@@ -4,6 +4,7 @@ session attribution, duplicate check at write time, usage measurement without po
 import asyncio
 import json
 import logging
+import re
 import socket
 from pathlib import Path
 
@@ -89,6 +90,8 @@ def test_health_api(db):
     code, h = api_call(m, m.health_api, path="/api/health")
     assert code == 200 and {"search", "llm", "embedding", "ok"} <= set(h)
     assert {"searches", "fallbacks", "share", "last_fallback", "state", "label"} <= set(h["search"])
+    # 0.3.6: the portal's "Was ist neu" tour compares this version with what the browser has seen
+    assert h["version"] == m._fundus_version() and re.fullmatch(r"\d+\.\d+\.\d+", h["version"])
 
 
 # ------------------------------------------------------------------ 2 start and stop

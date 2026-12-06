@@ -141,3 +141,35 @@ def test_expired_lock_release_with_real_rules(env):
     done = team.release_expired(a, t, confirm=True, actor="test")
     assert done["released"]
     assert team.checkout(a, gid)["status"] == "checked_out"
+
+
+def test_legacy_pq_rotation_with_real_rules(env):
+    """Finding M3 against the real rules: a team member whose record still has the format-1 wrapped_pq rotates its PQ keys
+    on connect (compare-and-set + field delete pass the rules), and still opens the team's epoch key sealed to the old
+    ML-KEM key (kem_sk_prev)."""
+    import json as _json
+    import shutil
+    from fundus import firebase as fb
+    a, b, root, em = env["a"], env["b"], env["root"], env["email"]
+    r1 = slide(a, root, "Rot/folien/eins.html", "Eins", (10, 20, 30))
+    t = team.create(a, r1["project"], [em["b"]])["team"]
+    team.accept(b, t, project="rot-b")
+    team.sync(a, t)
+    cb = cloud.cloud_dir(b)
+    old = _json.loads((cb / "identity.json").read_text())
+    # make B's record a 0.3.5–0.3.7.1 one (admin write, the rules no longer allow wrapped_pq)
+    url = f"{cloud.FS}projects/{cloud.PROJECT}/databases/(default)/documents/cloud_users/{old['uid']}"
+    cloud.http("PATCH", url + "?updateMask.fieldPaths=wrapped_pq&updateMask.fieldPaths=wrapped_pq_pw",
+               body={"fields": fb.fields({"wrapped_pq": cloud.pq.legacy_wrap_pq(old)})}, headers={"Authorization": "Bearer owner"})
+    cloud.disconnect(cb)
+    shutil.rmtree(cb / "teams", ignore_errors=True)                  # a fresh machine: no cached epoch keys
+    r = cloud.connect(cb, em["b"], f"passwort-b-{em['b'][1:].split('@')[0]}")
+    assert r["pq_keys"] == "rotated"
+    rec = cloud.http("GET", url, headers={"Authorization": "Bearer owner"})["fields"]
+    assert "wrapped_pq" not in rec and "wrapped_pq_pw" in rec
+    new = _json.loads((cb / "identity.json").read_text())
+    assert new["kem_pk"] != old["kem_pk"] and new["kem_sk_prev"] == [old["kem_sk"]]
+    out = team.sync(b, t)
+    assert not out["errors"] and not any(x["errors"] for x in out["teams"]), out
+    out = team.sync(a, t)
+    assert not out["errors"] and not any(x["errors"] for x in out["teams"]), out

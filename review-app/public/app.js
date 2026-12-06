@@ -2,13 +2,21 @@
  * Fundus Review – die öffentliche Prüfseite. Eine eingeladene Person öffnet ihren persönlichen Link /r/<token>; sie gibt
  * nichts ein. Ablauf: anonym bei Firebase anmelden → access/<sha256(token)> lesen (Name, Prüfung, gültig bis) →
  * claims/<uid> anlegen → Prüfung, Folien, Prüfende, Fortschritt und Beiträge live lesen (Firestore-Regeln prüfen jeden Zugriff).
- * Beiträge: Kommentar (optional mit markiertem Bereich auf der Folie), Urteil zu Quellen und Datenpunkten
- * (korrekt / fraglich / falsch, Notiz oder bessere Quelle), „Folie durchgesehen“. Die Spark holt sie ab (synced) und schreibt
- * Antwort und Status zurück. Sprachen: Englisch (Standard), Deutsch, Ukrainisch (i18n.js). Gestaltung: Circle-Design des Portals.
+ * Beiträge: Kommentar (optional mit einer Markierung auf der Folie: Rahmen, Kreis, Pfeil, Skizze mit mehreren Strichen,
+ * Textnadel), Urteil zu Quellen und Datenpunkten (korrekt / fraglich / falsch, Notiz oder bessere Quelle), „Folie durchgesehen“.
+ * Die Spark holt sie ab (synced) und schreibt Antwort und Status zurück. Sprachen: Englisch (Standard), Deutsch, Ukrainisch
+ * (i18n.js). Gestaltung: Circle-Design des Portals. Seit 0.3.6 kommen Bühne, Zeichnen, Notizbereich (unten oder rechts,
+ * ziehbar) und Textfeld aus dem gemeinsamen review-kit des Portals (vendor/review-kit/); diese Datei ist nur der Adapter
+ * (Firestore, Link-Token, Texte); statt der Urteile des Selbst-Reviews bleibt „Folie durchgesehen“.
  */
 import { firebaseConfig, SDK } from './config.js';
 import { t, lang, locale, LANGS, setLang } from './i18n.js';
-import { TOOLS, anchor, shapeNode, newSvg, makeShape, bigEnough, isShape } from './shapes.js';
+import { TOOLS, anchor, shapeNode, newSvg, isShape, clampShape } from './shapes.js';
+// das gemeinsame review-kit des Portals (build.sh kopiert portal/js/review-kit/ nach public/vendor/review-kit/)
+import { createDraw, shortText } from './vendor/review-kit/draw.js';
+import { createPanel } from './vendor/review-kit/panel.js';
+import { createNoteField } from './vendor/review-kit/notefield.js';
+import { bindKeys } from './vendor/review-kit/keys.js';
 
 // die drei SDK-Module parallel laden (index.html lädt sie per modulepreload schon vor)
 const [{ initializeApp }, { getAuth, signInAnonymously, signOut, onAuthStateChanged }, fs] = await Promise.all([
@@ -106,69 +114,126 @@ async function start() {
   run(a.review, me, a, hash);
 }
 
+
+/* ------------------------------------------------------------------ Formen über Firestore
+ * Firestore speichert keine Listen in Listen. Der Stift mit mehreren Strichen ({tool:'pen', strokes:[[x1, y1, …], …]})
+ * geht deshalb als ein Text je Strich ("0.12,0.4,0.125,0.41") hinaus; die Regeln lassen darin nur Zahlen von 0 bis 1
+ * mit höchstens 3 Nachkommastellen zu. review_sync macht daraus wieder Zahlenlisten (feedback.shape wie im Portal). */
+const r3 = (v) => Math.round(v * 1000) / 1000;
+function toWire(s) {
+  const c = clampShape(s);
+  if (c?.tool === 'pen') return { tool: 'pen', strokes: c.strokes.map((st) => st.map((v) => String(r3(v))).join(',')) };
+  return c;
+}
+function fromWire(s) {
+  if (s?.tool !== 'pen' || !Array.isArray(s.strokes)) return s;
+  const strokes = s.strokes.map((st) => (typeof st === 'string' ? st.split(',').map(Number) : Array.isArray(st) ? st : []))
+    .filter((st) => st.length >= 2 && st.every((v) => typeof v === 'number' && Number.isFinite(v)));
+  return { tool: 'pen', strokes };
+}
+
 /* ------------------------------------------------------------------ Prüfung */
 function run(rid, me, access, hash) {
   const S = { review: null, slides: [], people: new Map(), items: [], pos: 1, tab: 'comments', tool: null, rect: null,
-    done: new Set(), progress: new Map(), finished: !!access.finished };
+    done: new Set(), progress: new Map(), finished: !!access.finished, showAll: null, first: null };
   const main = $('main');
-  const img = el('img.rva-img', { alt: '' });
-  const layer = newSvg();
-  const marks = el('div.rva-marks');
-  const frame = el('div.rva-frame', img, layer, marks);
-  const prev = el('button.btn', { type: 'button', 'aria-label': t('prev_slide') }, '←');
-  const next = el('button.btn', { type: 'button', 'aria-label': t('next_slide') }, '→');
-  const posEl = el('span.small.rva-pos');
-  const toolBtns = TOOLS.map((tool) => {
-    const b = el('button.btn.rva-tool', { type: 'button', 'aria-pressed': 'false', 'data-tool': tool, title: t(`tool_${tool}_title`) },
-      el('span.rva-tool__ic', { 'aria-hidden': 'true', 'data-tool': tool }), t(`tool_${tool}`));
-    b.addEventListener('click', () => setDraw(S.tool === tool ? null : tool));
+  const appRoot = $('app');
+
+  // ---------------------------------------------------------------- Gerüst: Leiste, Folienleiste, Bühne, Notizbereich, Feld
+  const prev = el('button.btn.btn--small.rva-nav', { type: 'button', 'aria-label': t('prev_slide'), title: `${t('prev_slide')} (K, ←)` }, '←');
+  const next = el('button.btn.btn--small.rva-nav', { type: 'button', 'aria-label': t('next_slide'), title: `${t('next_slide')} (J, →)` }, '→');
+  const posEl = el('span.rva-pos');
+  const TOOL_DEFS = [
+    { t: null, key: 'v', ic: 'v', label: t('tool_pointer'), title: t('tool_pointer_title') },
+    { t: 'rect', key: 'r', ic: 'r', label: t('tool_rect'), title: t('tool_rect_title') },
+    { t: 'ellipse', key: 'c', ic: 'o', label: t('tool_ellipse'), title: t('tool_ellipse_title') },
+    { t: 'arrow', key: 'a', ic: 'a', label: t('tool_arrow'), title: t('tool_arrow_title') },
+    { t: 'pen', key: 'p', ic: 'p', label: t('tool_pen'), title: t('tool_pen_title') },
+    { t: 'text', key: 't', ic: 't', label: t('tool_text'), title: t('tool_text_title') },
+  ].filter((x) => x.t === null || TOOLS.includes(x.t));
+  const toolBtns = TOOL_DEFS.map((x) => {
+    const b = el('button.rva-tool', { type: 'button', 'aria-pressed': 'false', 'data-tool': x.t ?? 'pointer', title: `${x.title} (${x.key.toUpperCase()})` },
+      el('i', { class: `rva-tic rva-tic--${x.ic}`, 'aria-hidden': 'true' }), el('span.rva-tool__l', x.label), el('kbd', x.key.toUpperCase()));
+    b.addEventListener('click', () => setTool(x.t));
     return b;
   });
-  const drawBtn = el('div.rva-tools', { role: 'group', 'aria-label': t('mark_area') }, toolBtns);
-  const doneBtn = el('button.btn.rva-done', { type: 'button', 'aria-pressed': 'false', title: t('slide_done_title') }, t('slide_done'));
-  const mine = el('span.small.rva-mine');
-  doneBtn.addEventListener('click', async () => {
-    if (S.finished) return;
-    const p = S.pos;
-    const nextSet = new Set(S.done);
-    if (nextSet.has(p)) nextSet.delete(p); else nextSet.add(p);
-    // the last slide finishes the review: from then on the link is read-only
-    if (S.slides.every((x) => nextSet.has(x.position)) && !window.confirm(t('finish_confirm'))) return;
-    doneBtn.disabled = true;
-    try {
-      await setDoc(doc(db, 'reviews', rid, 'progress', me.id), { slides: [...nextSet].sort((a, b) => a - b), updated: serverTimestamp() });
-      toast(nextSet.has(p) ? t('marked_done') : t('unmarked'));
-      if (nextSet.has(p)) { const i = S.slides.findIndex((s) => s.position === p); const nx = S.slides.slice(i + 1).find((s) => !nextSet.has(s.position)); if (nx) go(nx.position); }
-    } catch (e) { toast(t('not_saved', { err: e.code ?? e.message }), 5000); }
-    doneBtn.disabled = false;
-  });
-  const strip = el('div.rva-strip', { role: 'list' });
-  const side = el('aside.rva-side');
-  // Vollbild: die Folie mit Leiste (blättern, zeichnen, durchgesehen) füllt den Bildschirm; Knopf, Symbol auf der Folie, Taste F
-  const fullBtn = el('button.btn.rva-full', { type: 'button', 'aria-pressed': 'false', title: t('full_title') });
+  const tools = el('div.rva-tools', { role: 'group', 'aria-label': t('mark_area') }, toolBtns);
+  const mine = el('span.rva-prog');
+  const laySide = el('button.rva-lay', { type: 'button', 'aria-pressed': 'false', title: t('layout_side'), 'aria-label': t('layout_side') }, '▥');
+  const layDock = el('button.rva-lay', { type: 'button', 'aria-pressed': 'false', title: t('layout_dock'), 'aria-label': t('layout_dock') }, '▤');
+  laySide.addEventListener('click', () => setLayout('side'));
+  layDock.addEventListener('click', () => setLayout('dock'));
+  const laySeg = el('span.rva-layseg', { role: 'group', 'aria-label': t('layout') }, laySide, layDock);
+  // Vollbild: Folie, Leiste und „Folie durchgesehen“ füllen den Bildschirm; Knopf, Symbol auf der Folie, Taste F
+  const fullBtn = el('button.btn.btn--small.rva-full', { type: 'button', 'aria-pressed': 'false', title: t('full_title') });
+  const bar = el('div.rva-bar', prev, posEl, next, el('span.rva-sep'), tools, el('span.rva-grow'), mine, laySeg, fullBtn);
+
+  const strip = el('nav.rva-strip', { 'aria-label': t('review_slides') });
+
+  const img = el('img.rva-img', { alt: '', draggable: 'false' });
+  const marks = newSvg();
+  marks.classList.add('rk-layer', 'rva-marks');
+  const pins = el('div.rva-pins');
   const corner = el('button.rva-corner', { type: 'button' });
-  frame.append(corner);
-  const stage = el('section.rva-stage', el('div.rva-bar', prev, posEl, next, el('span.rva-grow'), mine, drawBtn, doneBtn, fullBtn), frame, strip);
-  main.replaceChildren(stage, side);
+  const frame = el('div.rk-frame.rva-frame', img, marks, pins, corner);
+  const stage = el('div.rva-stage', frame);
+
+  // statt der Urteile des Portals: „Folie durchgesehen“ an derselben Stelle direkt unter der Folie
+  const slideLbl = el('span.rva-lbl');
+  const doneBtn = el('button.btn.btn--small.rva-done', { type: 'button', 'aria-pressed': 'false', title: t('slide_done_title') }, t('slide_done'));
+  const hint = el('span.rva-hint');
+  const doneBar = el('div.rva-donebar', slideLbl, doneBtn, el('span.rva-grow'), hint);
+
+  const notesHead = el('div.rva-notes__head');
+  const tabs = el('div.rk-tabs', { role: 'tablist' });
+  const collapsedLine = el('div.rk-collapsed');
+  const list = el('div.rk-list');
+  const notes = el('div.rva-notes', notesHead, tabs, collapsedLine, list);
+  const fieldWrap = el('div.rva-fieldwrap');
+  const panelRoot = el('div.rva-panel');
+  main.classList.add('rva-main--review');
+  main.replaceChildren(bar, el('div.rva-work', strip, panelRoot));
+
+  // die Seite folgt der sichtbaren Höhe: bei offener Bildschirmtastatur (iPad) bleiben Feld und „Senden“ darüber
+  const fitViewport = () => appRoot.style.setProperty('--vvh', `${Math.round(window.visualViewport?.height ?? window.innerHeight)}px`);
+  window.visualViewport?.addEventListener('resize', fitViewport);
+  window.addEventListener('resize', fitViewport);
+  fitViewport();
+  const panel = createPanel({ root: panelRoot, stage, verdict: doneBar, notes, field: fieldWrap,
+    strings: { resize: t('resize') }, layout: { strip: 0, bar: 0 } });
+  const draw = createDraw({
+    frame, img,
+    strings: { done: t('sk_done'), doneTitle: t('sk_done_title'), discard: t('sk_discard'), undo: t('sk_undo'), bar: t('sk_bar') },
+    onShape: (shape) => onShape(shape),
+    onCancel: () => {},
+  });
+  // nach dem Abschluss ist der Link nur noch lesend: auch der Pencil zeichnet dann nicht
+  stage.addEventListener('pointerdown', (e) => { if (S.finished) e.stopPropagation(); }, true);
+  // genau eine aktive Eingabe: Tippen ins Feld schliesst eine laufende Skizze ab
+  fieldWrap.addEventListener('focusin', () => { if (draw.tool === 'pen') draw.finalize(); });
+  fieldWrap.addEventListener('input', () => { if (S.rect?.tool === 'text') drawMarks(); });
+
+  // ---------------------------------------------------------------- Vollbild
   const isFull = () => document.fullscreenElement ?? document.webkitFullscreenElement ?? null;
   const showFull = (on) => {
-    stage.classList.toggle('rva-stage--full', on);
+    appRoot.classList.toggle('rva--full', on);
     document.body.classList.toggle('rva-noscroll', on);
     fullBtn.textContent = on ? t('full_off') : t('full_on');
     fullBtn.setAttribute('aria-pressed', String(on));
     corner.textContent = on ? '⤡' : '⤢';
     corner.title = on ? t('full_off').replace(/^\S+\s/, '') : t('full_on').replace(/^\S+\s/, '');
     corner.setAttribute('aria-label', corner.title);
+    window.dispatchEvent(new Event('resize'));   // das Panel misst die Fläche neu
   };
   const toggleFull = async () => {
-    const on = !stage.classList.contains('rva-stage--full');
+    const on = !appRoot.classList.contains('rva--full');
     showFull(on);
     try {
-      if (on && !isFull()) await (stage.requestFullscreen?.() ?? stage.webkitRequestFullscreen?.());
+      if (on && !isFull()) await (appRoot.requestFullscreen?.() ?? appRoot.webkitRequestFullscreen?.());
       else if (!on && isFull()) await (document.exitFullscreen?.() ?? document.webkitExitFullscreen?.());
     } catch { /* nur Fenster füllen */ }
   };
-  const leftFull = () => { if (!isFull() && stage.classList.contains('rva-stage--full')) showFull(false); };
+  const leftFull = () => { if (!isFull() && appRoot.classList.contains('rva--full')) showFull(false); };
   document.addEventListener('fullscreenchange', leftFull);
   document.addEventListener('webkitfullscreenchange', leftFull);
   fullBtn.addEventListener('click', toggleFull);
@@ -177,52 +242,109 @@ function run(rid, me, access, hash) {
   img.addEventListener('dblclick', () => { if (!S.tool) toggleFull(); });
   showFull(false);
 
-  prev.addEventListener('click', () => go(S.pos - 1));
-  next.addEventListener('click', () => go(S.pos + 1));
+  // ---------------------------------------------------------------- Tasten (wie im Portal) und Finger
+  prev.addEventListener('click', () => go(neighbour(-1)));
+  next.addEventListener('click', () => go(neighbour(1)));
+  const keyMap = {
+    j: () => go(neighbour(1)), ArrowRight: () => go(neighbour(1)), k: () => go(neighbour(-1)), ArrowLeft: () => go(neighbour(-1)),
+    f: () => toggleFull(),
+    n: () => field?.focus(),
+    l: () => setLayout(panel.mode === 'dock' ? 'side' : 'dock'),
+  };
+  for (const x of TOOL_DEFS) keyMap[x.key] = () => setTool(x.t);
+  bindKeys(keyMap, { except: () => !!document.querySelector('dialog[open]') });
+  // Esc verlässt nur das Vollbild im Fenster (das echte Vollbild beendet der Browser selbst); im Textfeld verlässt Esc das Feld
   document.addEventListener('keydown', (e) => {
-    if (e.target.closest('input, textarea, select')) return;
-    if (e.key === 'ArrowLeft') go(S.pos - 1);
-    if (e.key === 'ArrowRight') go(S.pos + 1);
-    if ((e.key === 'f' || e.key === 'F') && !e.metaKey && !e.ctrlKey) { e.preventDefault(); toggleFull(); }
-    if (e.key === 'Escape' && stage.classList.contains('rva-stage--full') && !isFull()) showFull(false);
+    if (e.key !== 'Escape' || e.target?.closest?.('input, textarea, select')) return;
+    if (appRoot.classList.contains('rva--full') && !isFull()) showFull(false);
   });
-  function setDraw(tool) {
+  // Finger: waagrecht wischen blättert (die Bühne lässt pan-y dem Browser)
+  let x0 = null;
+  stage.addEventListener('touchstart', (e) => {
+    // with a drawing tool chosen the finger draws – no page turn then
+    x0 = e.touches.length === 1 && !stage.querySelector('.rk-frame--draw') ? e.touches[0].clientX : null;
+  }, { passive: true });
+  stage.addEventListener('touchend', (e) => {
+    if (x0 === null) return;
+    const dx = e.changedTouches[0].clientX - x0; x0 = null;
+    if (Math.abs(dx) > 60) go(neighbour(dx < 0 ? 1 : -1));
+  });
+
+  function setTool(tool) {
+    if (S.finished) tool = null;
     S.tool = tool;
-    toolBtns.forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.tool === tool)));
-    frame.classList.toggle('rva-frame--draw', !!tool);
-    if (tool) { S.tab = 'comments'; drawSide(); toast(t(`tool_${tool}_hint`)); }
+    draw.setTool(tool);
+    drawBar(); drawDone();
+    if (tool) { S.tab = 'comments'; drawNotes(); toast(t(`tool_${tool}_hint`)); }
   }
-  // Zeichnen mit Pointer Events (Maus, Trackpad, Stift, Finger): Rahmen/Kreis aufziehen, Pfeil ziehen, Freihand mit dem Stift
-  let start = null, path = [];
-  let draft = null;
-  const at = (e) => { const r = img.getBoundingClientRect(); return { x: Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)), y: Math.min(1, Math.max(0, (e.clientY - r.top) / r.height)) }; };
-  function drawDraft(shape) {
-    draft?.remove(); draft = null;
-    if (shape) { draft = shapeNode(shape, 'shape shape--draft'); layer.append(draft); }
+  function setLayout(m) { panel.setMode(m); drawBar(); }
+
+  // ---------------------------------------------------------------- Textfeld (review-kit)
+  let field = null;
+  let fieldKey = null;
+  function makeField(force = false) {
+    const s = slide();
+    if (!s) return;
+    if (S.finished) {
+      field?.destroy(); field = null; fieldKey = null;
+      fieldWrap.replaceChildren(el('p.small.rva-finished', t('field_finished')));
+      return;
+    }
+    const key = `rv:${rid}:${me.id}:${s.position}`;
+    if (field && fieldKey === key && !force) return;
+    field?.destroy();
+    fieldKey = key;
+    field = createNoteField({
+      strings: { newNote: t('new_comment'), editNote: t('new_comment'), error: t('w_error'), suggestion: t('w_suggestion'), save: t('send'),
+        chars: t('chars'), draftSaving: t('draft_saving'), draftSaved: t('draft_saved'),
+        chip: { rect: t('tool_rect'), ellipse: t('tool_ellipse'), arrow: t('tool_arrow'), pen: t('tool_sketch'), text: t('tool_text') } },
+      draftKey: key,
+      onSave: (v) => send(v),
+      onCancel: () => {},
+    });
+    fieldWrap.replaceChildren(field.root);
+    const ta = field.root.querySelector('textarea');
+    ta.placeholder = S.rect ? t('comment_marked_placeholder') : t('comment_placeholder_kit');
+    ta.setAttribute('aria-label', t('comment_label'));
+    // einen gespeicherten Entwurf gleich zeigen (das Feld lädt ihn beim Fokus)
+    try { if (localStorage.getItem(`fundus-review-draft:${key}`)) { ta.focus({ preventScroll: true }); ta.blur(); } } catch { /* privat */ }
+    if (S.rect) field.attach(S.rect);
   }
-  frame.addEventListener('pointerdown', (e) => {
-    if (!S.tool) return;
-    start = at(e); path = [start];
-    frame.setPointerCapture(e.pointerId); e.preventDefault();
-  });
-  frame.addEventListener('pointermove', (e) => {
-    if (!start) return;
-    const p = at(e);
-    if (S.tool === 'pen') path.push(p);
-    S.rect = makeShape(S.tool, start, p, path);
-    drawDraft(S.rect);
-  });
-  frame.addEventListener('pointerup', () => {
-    if (!start) return;
-    start = null;
-    if (!S.rect || !bigEnough(S.rect)) { S.rect = null; drawDraft(null); return; }
-    setDraw(null); drawSide();
-    side.querySelector('textarea')?.focus();
-  });
+
+  async function send({ text, weight, saveAndNext }) {
+    const s = slide();
+    if (!s || S.finished) return;
+    const shape = S.rect ? toWire(S.rect) : null;
+    try {
+      await addDoc(collection(db, 'reviews', rid, 'items'), {
+        slide: s.position, exhibit: s.exhibit, version: s.version, kind: shape ? 'shape' : 'comment', text,
+        weight: weight === 'suggestion' ? 'suggestion' : 'error',
+        author: me.id, authorName: me.name, created: serverTimestamp(), synced: false, ...(shape ? { shape } : {}),
+      });
+    } catch (e) { toast(t('not_sent', { err: e.code ?? e.message }), 5000); return false; }
+    if (slide() === s) { S.rect = null; makeField(true); drawMarks(); }
+    toast(t('comment_sent'));
+    if (saveAndNext) go(neighbour(1));
+    return true;
+  }
+
+  // ---------------------------------------------------------------- Zeichnen: eine Form je Beitrag (S.rect)
+  let navigating = false;
+  function onShape(shape) {
+    if (S.finished || !isShape(shape)) return;
+    S.rect = shape;
+    makeField();
+    field?.attach(shape);
+    const ta = field?.root.querySelector('textarea');
+    if (ta) ta.placeholder = t('comment_marked_placeholder');
+    if (S.tab !== 'comments') { S.tab = 'comments'; drawNotes(); }
+    drawMarks();
+    if (!navigating) field?.focus();
+  }
 
   onSnapshot(doc(db, 'access', hash), (d) => {
     const f = !!d.data()?.finished;
-    if (f !== S.finished) { S.finished = f; S.tool = null; drawAll(); }
+    if (f !== S.finished) { S.finished = f; S.rect = null; setTool(null); drawAll(); makeField(true); }
   }, () => {});
   onSnapshot(doc(db, 'reviews', rid), (d) => {
     S.review = d.data();
@@ -245,45 +367,97 @@ function run(rid, me, access, hash) {
     drawAll();
   });
   onSnapshot(query(collection(db, 'reviews', rid, 'items'), orderBy('created')), (q) => {
-    S.items = q.docs.map((d) => ({ id: d.id, ...d.data() }));
+    S.items = q.docs.map((d) => { const x = d.data(); return { id: d.id, ...x, ...(x.shape ? { shape: fromWire(x.shape) } : {}) }; });
     drawAll();
   });
 
   const slide = () => S.slides.find((s) => s.position === S.pos) ?? (S.slides.length ? null : S.first?.position === S.pos ? S.first : null);
   const itemsOf = (s) => S.items.filter((i) => i.slide === s.position);
-  function go(p) {
-    if (!S.slides.some((s) => s.position === p)) return;
-    S.pos = p; S.rect = null; S.showAll = null; drawDraft(null); setDraw(null); drawAll();
+  const shapesOf = (s) => itemsOf(s).filter((x) => isShape(x.shape) && x.version === s.version);
+  /** Position der Nachbarfolie (dir = +1 / −1) oder null. */
+  function neighbour(dir) {
+    const i = S.slides.findIndex((s) => s.position === S.pos);
+    return i < 0 ? null : S.slides[i + dir]?.position ?? null;
   }
+  /** Folie verlassen: laufende Skizze abschliessen; eine Markierung mit Text wird gesendet, ohne Text verworfen (wie im Portal). */
+  async function leave() {
+    navigating = true;
+    try { draw.finalize(); } finally { navigating = false; }
+    if (S.rect && !S.finished) {
+      const text = field?.value.trim();
+      if (text) await send({ text, weight: 'error', saveAndNext: false });
+      else toast(t('mark_discarded'));
+    }
+    S.rect = null;
+  }
+  async function go(p) {
+    if (p === null || p === undefined || p === S.pos || !S.slides.some((s) => s.position === p)) return;
+    await leave();
+    S.pos = p; S.showAll = null;
+    S.tool = null; draw.setTool(null);
+    drawAll();
+  }
+
+  doneBtn.addEventListener('click', async () => {
+    if (S.finished) return;
+    const p = S.pos;
+    const nextSet = new Set(S.done);
+    if (nextSet.has(p)) nextSet.delete(p); else nextSet.add(p);
+    // the last slide finishes the review: from then on the link is read-only
+    if (S.slides.every((x) => nextSet.has(x.position)) && !window.confirm(t('finish_confirm'))) return;
+    doneBtn.disabled = true;
+    try {
+      await setDoc(doc(db, 'reviews', rid, 'progress', me.id), { slides: [...nextSet].sort((a, b) => a - b), updated: serverTimestamp() });
+      toast(nextSet.has(p) ? t('marked_done') : t('unmarked'));
+      if (nextSet.has(p)) { const i = S.slides.findIndex((s) => s.position === p); const nx = S.slides.slice(i + 1).find((s) => !nextSet.has(s.position)); if (nx) go(nx.position); }
+    } catch (e) { toast(t('not_saved', { err: e.code ?? e.message }), 5000); }
+    doneBtn.disabled = false;
+  });
 
   function drawAll() {
     const s = slide();
-    if (!s) { side.replaceChildren(el('p.muted', t('loading_slides'))); return; }
-    const list = S.slides.length ? S.slides : [s];
-    const i = list.indexOf(s);
+    drawBar();
+    if (!s) { list.replaceChildren(el('p.small.muted.rva-pad', t('loading_slides'))); return; }
+    const all = S.slides.length ? S.slides : [s];
+    const i = all.indexOf(s);
+    showImage(s);
+    // Nachbarfolien vorladen: Blättern zeigt sofort das scharfe Bild
+    [all[i - 1], all[i + 1]].forEach((x) => { if (x?.image && !preloaded.has(x.image)) { preloaded.add(x.image); new Image().src = x.image; } });
+    drawStrip();
+    drawDone();
+    drawMarks();
+    drawNotes();
+    makeField();
+  }
+
+  function drawBar() {
+    const s = slide();
+    const all = S.slides.length ? S.slides : s ? [s] : [];
+    const i = s ? all.indexOf(s) : -1;
     const total = S.slides.length || S.review?.slideCount || 1;
-    posEl.textContent = t('slide_n_of', { n: i + 1, total });
+    posEl.textContent = s ? t('slide_n_of', { n: i + 1, total }) : '';
+    prev.disabled = i <= 0; next.disabled = i < 0 || i >= all.length - 1;
+    tools.hidden = S.finished;
+    toolBtns.forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.tool === (S.tool ?? 'pointer'))));
+    const nDone = S.slides.filter((x) => S.done.has(x.position)).length;
+    const txt = S.slides.length && nDone === S.slides.length ? t('progress_all', { total }) : t('progress_mine', { n: nDone, total });
+    mine.replaceChildren(el('i', { style: { '--p': `${Math.round(100 * nDone / Math.max(1, total))}%` }, 'aria-hidden': 'true' }), el('span.rva-prog__l', txt));
+    mine.title = txt;
+    laySide.setAttribute('aria-pressed', String(panel.mode === 'side'));
+    layDock.setAttribute('aria-pressed', String(panel.mode === 'dock'));
+  }
+
+  function drawDone() {
+    const s = slide();
+    if (!s) return;
+    const all = S.slides.length ? S.slides : [s];
+    slideLbl.textContent = t('slide_n', { n: all.indexOf(s) + 1 });
     const isDone = S.done.has(s.position);
     doneBtn.setAttribute('aria-pressed', String(isDone));
     doneBtn.textContent = S.finished ? t('done_locked') : isDone ? t('slide_done_on') : t('slide_done');
     doneBtn.disabled = S.finished;
-    drawBtn.hidden = S.finished;
-    const nDone = S.slides.filter((x) => S.done.has(x.position)).length;
-    mine.textContent = S.slides.length && nDone === S.slides.length ? t('progress_all', { total }) : t('progress_mine', { n: nDone, total });
-    prev.disabled = i === 0; next.disabled = i === list.length - 1;
-    showImage(s);
-    // Nachbarfolien vorladen: Blättern zeigt sofort das scharfe Bild
-    [list[i - 1], list[i + 1]].forEach((x) => { if (x?.image && !preloaded.has(x.image)) { preloaded.add(x.image); new Image().src = x.image; } });
-    const shapes = itemsOf(s).filter((x) => isShape(x.shape) && x.version === s.version);
-    [...layer.querySelectorAll('g:not(.shape--draft)')].forEach((g) => g.remove());
-    shapes.forEach((x) => layer.insertBefore(shapeNode(x.shape, `shape${x.author?.startsWith('ai:') ? ' shape--ai' : ''}${x.author === me.id ? ' shape--mine' : ''}`), draft));
-    marks.replaceChildren(...shapes.map((x, k) => {
-      const p = anchor(x.shape);
-      return el('span.rva-pin', { title: `${x.authorName}: ${x.text}`, class: `rva-pin${x.author?.startsWith('ai:') ? ' rva-pin--ai' : ''}`,
-        style: { left: `${p.x * 100}%`, top: `${p.y * 100}%` } }, String(k + 1));
-    }));
-    drawStrip();
-    drawSide();
+    hint.replaceChildren(S.tool === 'pen' || S.rect?.tool === 'pen' ? t('pencil_hint') : '',
+      el('span.rva-hint__keys', el('kbd', 'J'), ` ${t('keys_hint')}`, el('kbd', 'K'), ` ${t('keys_prev')}`, el('kbd', 'N'), ` ${t('keys_note')}`));
   }
 
   /** Folienbild: zuerst die kleine Vorschau (meist schon geladen), dann das scharfe Bild, sobald es da ist. */
@@ -300,93 +474,116 @@ function run(rid, me, access, hash) {
     full.onload = done; full.onerror = done;
   }
 
-  /** Vorschauleiste nur neu bauen, wenn sich Folien, Beiträge oder „durchgesehen“ ändern; beim Blättern nur markieren. */
+  /** Markierungen auf der Folie: eigene in Korrektur-Magenta, andere Personen grün, Gemini violett (beide gestrichelt). */
+  function pin(x, y, label, who, title, text) {
+    const out = [el('span.rk-pin', { class: `rk-pin rva-pin--${who}`, title: title ?? null, style: { left: `${x * 100}%`, top: `${y * 100}%` } }, label)];
+    // rechts auf der Folie steht der Kurztext links der Nadel, damit er nicht über den Rand in den Notizbereich ragt
+    if (text) out.push(el('span.rk-plabel', { class: `rk-plabel rva-pin--${who}${x > 0.6 ? ' rva-plabel--left' : ''}`, style: { left: `${x * 100}%`, top: `${y * 100}%` } }, text));
+    return out;
+  }
+  // Name einer Person aus der Liste der Prüfenden (vom Fundus geschrieben), nicht aus dem Beitrag selbst; ältere Beiträge
+  // ohne Eintrag in der Liste zeigen weiter ihren authorName.
+  const nameOf = (x) => S.people.get(String(x.author))?.name ?? x.authorName ?? '';
+  const whoOf = (x) => (x.author?.startsWith('ai:') ? 'ai' : x.author === me.id ? 'mine' : 'person');
+  function drawMarks() {
+    marks.replaceChildren();
+    pins.replaceChildren();
+    const s = slide();
+    if (!s) return;
+    shapesOf(s).forEach((x, k) => {
+      const who = whoOf(x);
+      marks.append(shapeNode(x.shape, `shape shape--${who}`));
+      const a = anchor(x.shape);
+      pins.append(...pin(a.x, a.y, String(k + 1), who, `${nameOf(x)}: ${x.text}`, x.shape.tool === 'text' ? shortText(x.text) : null));
+    });
+    if (S.rect) {
+      marks.append(shapeNode(S.rect, 'shape shape--pending'));
+      const a = anchor(S.rect);
+      pins.append(...pin(a.x, a.y, '+', 'pending', null, S.rect.tool === 'text' ? shortText(field?.value) || t('text_pending') : null));
+    }
+  }
+
+  /** Folienleiste nur neu bauen, wenn sich Folien, Beiträge oder „durchgesehen“ ändern; beim Blättern nur markieren. */
   let stripKey = '';
   function drawStrip() {
     const key = JSON.stringify([S.slides.map((x) => [x.position, x.preview ?? x.image, x.title]), S.items.map((y) => [y.slide, y.kind]), [...S.done]]);
-    if (key !== stripKey) {
-      stripKey = key;
-      buildStrip();
-    }
+    if (key !== stripKey) { stripKey = key; buildStrip(); }
     strip.querySelectorAll('.rva-thumb').forEach((b) => {
       const on = b.dataset.pos === String(S.pos);
       b.setAttribute('aria-current', on ? 'true' : 'false');
-      if (on && b.offsetParent) { const l = b.offsetLeft - strip.offsetLeft; if (l < strip.scrollLeft || l + b.offsetWidth > strip.scrollLeft + strip.clientWidth) strip.scrollLeft = l - strip.clientWidth / 2 + b.offsetWidth / 2; }
+      if (on && b.offsetParent) b.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     });
   }
   function buildStrip() {
     strip.replaceChildren(...S.slides.map((x, k) => {
       const n = S.items.filter((y) => y.slide === x.position && y.kind !== 'check').length;
-      const b = el('button.rva-thumb', { type: 'button', role: 'listitem', 'data-pos': String(x.position), title: x.title ?? '' },
-        el('img', { src: x.preview ?? x.image, alt: '', loading: 'lazy' }), el('span.rva-thumb__n', String(k + 1)), n ? el('span.rva-thumb__c', String(n)) : null,
+      const b = el('button.rva-thumb', { type: 'button', 'data-pos': String(x.position), title: x.title ?? '' },
+        el('img', { src: x.preview ?? x.image, alt: '', loading: 'lazy', draggable: 'false' }), el('span.rva-thumb__n', String(k + 1)),
+        n ? el('span.rva-thumb__c', String(n)) : null,
         S.done.has(x.position) ? el('span.rva-thumb__done', { title: t('reviewed') }, '✓') : null);
       b.addEventListener('click', () => go(x.position));
       return b;
     }));
   }
 
-  function drawSide() {
+  // ---------------------------------------------------------------- Notizbereich: Reiter und Liste
+  function drawNotes() {
     const s = slide();
     if (!s) return;
     const its = itemsOf(s);
-    const shapes = its.filter((x) => isShape(x.shape) && x.version === s.version);
+    const shapes = shapesOf(s);
     const comments = its.filter((x) => x.kind !== 'check');
-    const tabs = [['comments', `${t('tab_comments')} ${comments.length || ''}`.trim()], ['sources', `${t('tab_sources')} ${arr(s.sources).length}`],
-      ['data', `${t('tab_data')} ${arr(s.data).length + arr(s.numbers).length}`], ['refs', t('tab_refs')]];
-    const seg = el('div.seg.rva-tabs', { role: 'tablist' }, tabs.map(([k, l]) => {
-      const b = el('button.seg__btn', { type: 'button', role: 'tab', 'aria-selected': String(S.tab === k), 'aria-checked': String(S.tab === k) }, l);
-      b.addEventListener('click', () => { S.tab = k; drawSide(); });
-      return b;
-    }));
-    const head = el('div.rva-side__head', el('span.label', s.eyebrow ?? t('slide_n', { n: S.slides.indexOf(s) + 1 })), el('h2.rva-side__title', s.title ?? ''), seg);
+    const all = S.slides.length ? S.slides : [s];
+    notesHead.replaceChildren(el('span.rva-lbl', s.eyebrow ?? t('slide_n', { n: all.indexOf(s) + 1 })), el('span.rva-notes__title', { title: s.title ?? '' }, s.title ?? ''));
+    const counts = { comments: comments.length, sources: arr(s.sources).length, data: arr(s.data).length + arr(s.numbers).length, refs: null };
+    const tab = (k, label) => {
+      const x = el('span', { role: 'tab', tabindex: '0', 'aria-selected': String(S.tab === k), class: S.tab === k ? 'on' : null }, label,
+        counts[k] !== null ? el('span.rva-tabc', String(counts[k])) : null);
+      const pick = () => { S.tab = k; drawNotes(); };
+      x.addEventListener('click', pick);
+      x.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(); } });
+      return x;
+    };
+    tabs.replaceChildren(tab('comments', t('tab_comments')), tab('sources', t('tab_sources')), tab('data', t('tab_data')), tab('refs', t('tab_refs')));
+    const listBtn = el('button.btn.btn--small', { type: 'button' }, t('list_open'));
+    listBtn.addEventListener('click', () => notes.classList.remove('rk-notes--collapsed'));
+    collapsedLine.replaceChildren(el('span.rva-lbl', t('slide_n', { n: all.indexOf(s) + 1 })),
+      el('span', comments.length === 1 ? t('one_comment') : t('n_comments', { n: comments.length })), el('span.rva-grow'), listBtn);
     let body;
-    if (S.tab === 'comments') body = commentsTab(s, comments, shapes);
+    if (S.tab === 'comments') body = commentsTab(comments, shapes);
     else if (S.tab === 'sources') body = checksTab(s, 'sources');
     else if (S.tab === 'refs') body = refsTab();
     else body = checksTab(s, 'data');
-    side.replaceChildren(...[S.finished ? el('p.small.rva-finished', t('finished_banner')) : null, head, body].filter(Boolean));
+    list.replaceChildren(body);
   }
 
   function itemCard(x, num) {
     const own = x.author === me.id;
+    const who = whoOf(x);
     const stKey = x.status ?? (x.synced ? 'open' : '');
-    const del = own && !x.synced ? el('button.btn.btn--ghost.btn--small', { type: 'button' }, t('delete')) : null;
-    del?.addEventListener('click', async () => { await deleteDoc(doc(db, 'reviews', rid, 'items', x.id)); toast(t('deleted')); });
-    return el('li.rva-item', { class: `rva-item${x.author?.startsWith('ai:') ? ' rva-item--ai' : ''}` },
-      el('div.rva-item__head', num ? el('span.rva-num', String(num)) : null, el('strong', own ? `${x.authorName} (${t('you')})` : x.authorName),
-        el('span.small.muted', x.created ? tfmt.format(asDate(x.created)) : t('sending')), el('span.rva-grow'),
-        x.verdict ? badge(...verdict(x.verdict)) : null,
-        x.weight === 'suggestion' ? badge(t('suggestion'), 'outline') : null,
-        STATUS[stKey] ? badge(t(`s_${stKey}`), STATUS[stKey]) : x.synced === false ? badge(t('sent_badge'), 'outline') : null),
-      x.text ? el('p.rva-item__text', x.text) : null,
-      x.note ? el('p.small.muted', x.note) : null,
-      x.reply ? el('p.small.rva-reply', el('strong', `${x.resolvedVersion ? t('reply_version', { v: x.resolvedVersion }) : t('reply')}: `), x.reply) : null,
-      del);
+    const del = own && !x.synced && !S.finished ? el('button.btn.btn--ghost.btn--small', { type: 'button' }, t('delete')) : null;
+    del?.addEventListener('click', async () => {
+      try { await deleteDoc(doc(db, 'reviews', rid, 'items', x.id)); toast(t('deleted')); } catch (e) { toast(t('not_saved', { err: e.code ?? e.message }), 5000); }
+    });
+    return el('li.rva-item', { class: `rva-item rva-item--${who}` },
+      el('span', { class: `rva-num rva-pin--${who}${num ? '' : ' rva-num--none'}` }, num ? String(num) : ''),
+      el('div.rva-item__body',
+        el('div.rva-item__text', x.weight === 'suggestion' ? el('span.rva-wt', { title: t('suggestion') }, '◇ ') : null, x.text ?? ''),
+        el('div.rva-item__meta', el('span', own ? `${nameOf(x)} (${t('you')})` : nameOf(x)), ' · ',
+          el('span', x.created ? tfmt.format(asDate(x.created)) : t('sending')),
+          x.shape && isShape(x.shape) ? ` · ${t(x.shape.tool === 'pen' ? 'tool_sketch' : `tool_${x.shape.tool}`)}` : '',
+          x.verdict ? [' ', badge(...verdict(x.verdict))] : null),
+        x.note ? el('p.small.muted', x.note) : null,
+        x.reply ? el('p.small.rva-reply', el('strong', `${x.resolvedVersion ? t('reply_version', { v: x.resolvedVersion }) : t('reply')}: `), x.reply) : null),
+      el('div.rva-item__side',
+        STATUS[stKey] ? badge(t(`s_${stKey}`), STATUS[stKey]) : x.synced === false ? badge(t('sent_badge'), 'outline') : null,
+        del));
   }
 
-  function commentsTab(s, comments, shapes) {
-    const list = comments.length ? el('ul.rva-items', comments.map((x) => itemCard(x, shapes.indexOf(x) >= 0 ? shapes.indexOf(x) + 1 : null)))
-      : el('p.small.muted', t('no_comments'));
-    const ta = el('textarea.input.rva-ta', { rows: 3, placeholder: S.rect ? t('comment_marked_placeholder') : t('comment_placeholder'), 'aria-label': t('comment_label'), maxlength: 4000 });
-    const send = el('button.btn.btn--primary', { type: 'button' }, t('send'));
-    const clearRect = S.rect ? el('button.btn.btn--ghost.btn--small', { type: 'button' }, t('remove_mark')) : null;
-    clearRect?.addEventListener('click', () => { S.rect = null; drawDraft(null); drawSide(); });
-    send.addEventListener('click', async () => {
-      const text = ta.value.trim();
-      if (!text) { ta.focus(); return; }
-      send.disabled = true;
-      try {
-        await addDoc(collection(db, 'reviews', rid, 'items'), {
-          slide: s.position, exhibit: s.exhibit, version: s.version, kind: S.rect ? 'shape' : 'comment', text,
-          author: me.id, authorName: me.name, created: serverTimestamp(), synced: false, ...(S.rect ? { shape: S.rect } : {}),
-        });
-        S.rect = null; drawDraft(null); ta.value = ''; toast(t('comment_sent'));
-      } catch (e) { toast(t('not_sent', { err: e.code ?? e.message }), 5000); }
-      send.disabled = false;
-    });
-    if (S.finished) return el('div.rva-tab', list);
-    return el('div.rva-tab', list, el('div.rva-form', S.rect ? el('p.small', el('span.rva-num.rva-num--new', '+'), t('mark_attached'), clearRect) : null,
-      ta, el('div.rva-form__row', el('span.small.muted', t('mark_hint')), send)));
+  function commentsTab(comments, shapes) {
+    const body = comments.length ? el('ul.rva-items', comments.map((x) => itemCard(x, shapes.indexOf(x) >= 0 ? shapes.indexOf(x) + 1 : null)))
+      : el('p.small.muted.rva-pad', t('no_comments'));
+    return el('div.rva-tab.rva-tab--comments', body, S.finished ? null : el('p.small.muted.rva-pad', t('mark_hint')));
   }
 
   /** Zahlen der Folie, wie Gemini sie geprüft hat (nur lesend) – unter „Daten“. */
@@ -420,7 +617,7 @@ function run(rid, me, access, hash) {
       s.sources_text && which === 'sources' ? el('p.small', el('span.label', t('source_line')), s.sources_text) : null);
     const list = el('ul.rva-checks', rows.slice(0, S.showAll?.[which] ? rows.length : 8).map((r) => checkRow(s, which, r)));
     const more = rows.length > 8 && !S.showAll?.[which] ? el('button.btn.btn--small', { type: 'button' }, t('show_all', { n: rows.length })) : null;
-    more?.addEventListener('click', () => { S.showAll = { ...(S.showAll ?? {}), [which]: true }; drawSide(); });
+    more?.addEventListener('click', () => { S.showAll = { ...(S.showAll ?? {}), [which]: true }; drawNotes(); });
     return el('div.rva-tab', el('p.small.rva-optional', t('optional_hint')), el('p.small.muted', which === 'sources' ? t('ask_source') : t('ask_data')),
       list, more);
   }
@@ -444,7 +641,7 @@ function run(rid, me, access, hash) {
         const li = checkRow(slides[0], 'sources', r);
         li.prepend(el('div.small.rva-used', t('used_on'), slides.map((x, k) => {
           const a = el('button.rva-link', { type: 'button' }, String(S.slides.indexOf(x) + 1));
-          a.addEventListener('click', () => { S.tab = 'sources'; go(x.position); });
+          a.addEventListener('click', () => { S.tab = 'sources'; if (x.position === S.pos) drawNotes(); else go(x.position); });
           return [k ? ', ' : '', a];
         })));
         return li;
@@ -455,7 +652,7 @@ function run(rid, me, access, hash) {
 
   /** Urteile der Prüfenden (letztes je Person). */
   function votes(latest) {
-    return el('ul.rva-votes', [...latest.values()].map((x) => el('li.small', badge(...verdict(x.verdict)), ` ${x.author === me.id ? t('you') : x.authorName}`, x.note ? ` – ${x.note}` : '')));
+    return el('ul.rva-votes', [...latest.values()].map((x) => el('li.small', badge(...verdict(x.verdict)), ` ${x.author === me.id ? t('you') : nameOf(x)}`, x.note ? ` – ${x.note}` : '')));
   }
 
   /** Urteilsknöpfe (freiwillig). aspect 'usage' = belegt diese Folie, 'source' = die Quelle selbst ist echt. */

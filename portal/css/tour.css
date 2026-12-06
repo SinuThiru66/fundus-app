@@ -1,0 +1,71 @@
+/* „Was ist neu“-Tour (0.3.6, WP-6): Spotlight + Popover. Farben aus tokens.css (hell und dunkel, auch data-theme). */
+.wn-scrim { position: fixed; inset: 0; z-index: 9000; background: transparent; cursor: default; }
+.wn-hole {
+  position: fixed; z-index: 9001; border-radius: 10px; pointer-events: none;
+  box-shadow: 0 0 0 3px var(--card, #fff), 0 0 0 6px var(--solid, #3a73d3), 0 0 0 200vmax rgba(14, 12, 10, .55);
+  transition: left .25s ease, top .25s ease, width .25s ease, height .25s ease;
+}
+:root[data-theme="dark"] .wn-hole { box-shadow: 0 0 0 3px var(--page, #141312), 0 0 0 6px var(--headline-accent, #86aef2), 0 0 0 200vmax rgba(0, 0, 0, .66); }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .wn-hole { box-shadow: 0 0 0 3px var(--page, #141312), 0 0 0 6px var(--headline-accent, #86aef2), 0 0 0 200vmax rgba(0, 0, 0, .66); }
+}
+.wn-pop {
+  position: fixed; z-index: 9002; width: 340px; max-width: calc(100vw - 24px); box-sizing: border-box;
+  background: var(--card, #fff); color: var(--ink, #22211f); border-radius: var(--r-panel, 8px);
+  border: 1px solid var(--line-2, rgba(45, 38, 28, .17)); box-shadow: var(--shadow-win, 0 18px 50px rgba(0, 0, 0, .28));
+  font: 14px/1.5 var(--sans, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+  transition: opacity .15s ease;
+}
+.wn-pop:focus { outline: none; }
+.wn-pop--busy { opacity: .6; }
+.wn-pop__arrow {
+  position: absolute; width: 14px; height: 14px; background: inherit; border: 1px solid var(--line-2, rgba(45, 38, 28, .17));
+  transform: rotate(45deg); box-sizing: border-box;
+}
+.wn-pop[data-side="right"] .wn-pop__arrow { left: -8px; top: calc(var(--wn-arrow, 24px) - 7px); border-right: 0; border-top: 0; }
+.wn-pop[data-side="left"] .wn-pop__arrow { right: -8px; top: calc(var(--wn-arrow, 24px) - 7px); border-left: 0; border-bottom: 0; }
+.wn-pop[data-side="bottom"] .wn-pop__arrow { top: -8px; left: calc(var(--wn-arrow, 28px) - 7px); border-bottom: 0; border-right: 0; }
+.wn-pop[data-side="top"] .wn-pop__arrow { bottom: -8px; left: calc(var(--wn-arrow, 28px) - 7px); border-top: 0; border-left: 0; }
+.wn-pop--center .wn-pop__arrow { display: none; }
+.wn-pop__body { position: relative; padding: 16px 18px 10px; border-radius: inherit; background: inherit; }
+.wn-pop__kicker { font-size: 11px; letter-spacing: .08em; text-transform: uppercase; font-weight: 600; color: var(--orange, #e5893a); padding-right: 92px; }
+.wn-pop h2 { font-size: 16px; font-weight: 600; margin: 4px 0 6px; line-height: 1.3; color: var(--ink, #22211f); font-family: inherit; }
+.wn-pop p { margin: 0; color: var(--ink-2, #5d5a54); }
+.wn-pop b, .wn-pop strong { color: var(--ink, #22211f); font-weight: 600; }
+.wn-pop kbd {
+  font: 12px var(--mono, ui-monospace, Menlo, monospace); padding: 0 5px; border: 1px solid var(--line-2, #d4dae0);
+  border-bottom-width: 2px; border-radius: 4px; background: var(--page, #f3efe7); color: var(--ink, #22211f); white-space: nowrap;
+}
+.wn-pop__foot { display: flex; align-items: center; gap: 8px; padding: 8px 18px 14px; }
+.wn-grow { flex: 1; }
+.wn-dots { display: flex; gap: 5px; }
+.wn-dots i { width: 7px; height: 7px; border-radius: 50%; background: var(--ink-4, #b7b2a8); opacity: .55; }
+.wn-dots i.past { opacity: 1; }
+.wn-dots i.on { background: var(--solid, #3a73d3); opacity: 1; width: 18px; border-radius: 4px; }
+.wn-count { font-size: 12px; color: var(--ink-3, #8c887f); margin-right: auto; white-space: nowrap; }
+.wn-btn {
+  font: inherit; font-size: 13px; font-weight: 600; border-radius: var(--r-btn, 4px); padding: 5px 12px; cursor: pointer;
+  border: 1px solid var(--line-2, #d4dae0); background: transparent; color: var(--ink, #22211f); white-space: nowrap;
+}
+.wn-btn:hover { background: var(--hover, rgba(45, 38, 28, .04)); }
+.wn-btn--primary { background: var(--solid, #3a73d3); border-color: var(--solid, #3a73d3); color: var(--onsolid, #fff); }
+.wn-btn--primary:hover { background: var(--solid, #3a73d3); filter: brightness(1.08); }
+.wn-btn:focus-visible, .wn-skip:focus-visible { outline: 2px solid var(--headline-accent, #2f66c9); outline-offset: 2px; }
+.wn-skip {
+  position: absolute; top: 12px; right: 14px; border: 0; background: none; padding: 2px 4px; color: var(--ink-3, #8c887f);
+  font: inherit; font-size: 12px; cursor: pointer; text-decoration: underline; text-underline-offset: 2px;
+}
+.wn-skip:hover { color: var(--ink, #22211f); }
+/* Begrüssungskarte */
+.wn-pop--center { width: 460px; }
+.wn-pop--center .wn-pop__body { padding: 22px 24px 8px; }
+.wn-pop--center .wn-pop__kicker { padding-right: 0; }
+.wn-pop--center h2 { font-size: 20px; }
+.wn-pop--center .wn-pop__foot { padding: 12px 24px 18px; }
+.wn-list { margin: 14px 0 4px; padding: 0; list-style: none; display: grid; grid-template-columns: 1fr 1fr; gap: 7px 16px; }
+.wn-list li { font-size: 13px; color: var(--ink, #22211f); padding-left: 18px; position: relative; line-height: 1.4; }
+.wn-list li::before { content: ""; position: absolute; left: 0; top: 5px; width: 8px; height: 8px; border-radius: 2px; background: var(--orange, #e5893a); }
+@media (max-width: 520px) { .wn-list { grid-template-columns: 1fr; } }
+@media (prefers-reduced-motion: reduce) { .wn-hole, .wn-pop { transition: none; } }
+/* Verwaltung: Link „Was ist neu?“ */
+.ad-whatsnew { display: flex; justify-content: flex-end; margin: -4px 0 8px; }

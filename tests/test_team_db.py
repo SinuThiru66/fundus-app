@@ -32,11 +32,11 @@ def test_migration_to_v3(tmp_path):
     con.commit()
     con.close()
     st = Store(p)
-    assert migrations.current(st.db) == 3
+    assert migrations.current(st.db) == migrations.LATEST
     have = {r[0] for r in st.db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     assert {"team", "team_member", "team_item", "team_event"} <= have
     res = migrations.migrate(st.db, p, log=lambda m: None)      # a second run is a no-op
-    assert res["applied"] == [] and res["to"] == 3
+    assert res["applied"] == [] and res["to"] == migrations.LATEST
     st.close()
 
 

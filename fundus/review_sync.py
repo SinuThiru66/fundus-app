@@ -14,7 +14,9 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import logging
 import secrets
+import sqlite3
 import time
 from datetime import datetime, timezone
 
@@ -24,6 +26,7 @@ from fundus.store import Store
 
 INTERVAL = 30
 AI_AUTHOR = "ai:gemini"
+log = logging.getLogger(__name__)
 
 
 def _now() -> datetime:
@@ -32,6 +35,44 @@ def _now() -> datetime:
 
 def _ts(s: str | None) -> datetime | None:
     return datetime.strptime(s, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc) if s else None
+
+
+MAX_STROKES, MAX_COORDS = 20, 4000   # the review-kit's clampShape limits (portal/js/review-kit/shapes.js)
+
+
+def shape_from_wire(shape):
+    """A shape as it comes from Firestore → the review-kit form stored in feedback.shape. Firestore has no lists in lists,
+    so the app sends each stroke of a multi-stroke pen as one string "x1,y1,x2,y2,…" (review-app/public/app.js toWire).
+    Those become number lists again (0–1, 3 decimals, at most 20 strokes / 4000 coordinates); every other shape – rect,
+    ellipse, arrow, text, the old pen with pts – passes unchanged. A pen without a usable stroke gives None."""
+    if not isinstance(shape, dict) or shape.get("tool") != "pen" or "strokes" not in shape:
+        return shape
+    strokes, total = [], 0
+    for st in shape.get("strokes") or []:
+        vals = st.split(",") if isinstance(st, str) else st if isinstance(st, list) else []
+        try:
+            nums = [float(v) for v in vals]
+        except (TypeError, ValueError):
+            continue
+        if any(n != n or n in (float("inf"), float("-inf")) for n in nums):
+            continue
+        nums = [round(min(1.0, max(0.0, n)), 3) for n in nums]
+        nums = nums[:len(nums) // 2 * 2][:MAX_COORDS - total]
+        if len(nums) < 2:
+            continue
+        strokes.append(nums)
+        total += len(nums)
+        if len(strokes) >= MAX_STROKES or total >= MAX_COORDS:
+            break
+    return {"tool": "pen", "strokes": strokes} if strokes else None
+
+
+def shape_to_wire(shape):
+    """The reverse for writes to Firestore (Gemini findings): pen strokes as strings, everything else unchanged."""
+    if isinstance(shape, dict) and shape.get("tool") == "pen" and isinstance(shape.get("strokes"), list):
+        return {"tool": "pen", "strokes": [st if isinstance(st, str) else ",".join(f"{round(float(v), 3):g}" for v in st)
+                                           for st in shape["strokes"]]}
+    return shape
 
 
 def _sig(obj) -> str:
@@ -187,7 +228,7 @@ def push_ai(store: Store, fc, rid: int) -> int:
              "author": AI_AUTHOR, "authorName": "Gemini", "created": _ts(r["created_at"]) or _now(), "synced": True,
              "fundusId": f"F-{r['id']}", "weight": r["weight"] or "error", **_remote_status(r)}
         if r["shape"]:
-            d["shape"] = json.loads(r["shape"])
+            d["shape"] = shape_to_wire(json.loads(r["shape"]))
         if r["verdict"]:
             d.update(verdict=r["verdict"], target={"kind": r["target_kind"], "id": str(r["target_id"])})
         if r["note"]:
@@ -237,8 +278,16 @@ def pull(store: Store, fc, rid: int) -> dict:
         if why is None:
             try:
                 target, kind = None, it.get("kind")
+                if not isinstance(it.get("text", ""), (str, type(None))):
+                    raise ValueError("Text hat ein falsches Format")
+                note = it.get("note") if isinstance(it.get("note"), str) else None
+                shape = shape_from_wire(it.get("shape")) if kind == "shape" else None
+                if kind == "shape" and shape is None:
+                    kind = "comment"   # a mark without a usable stroke: keep the text as a comment
                 if kind == "check":
-                    t = it.get("target") or {}
+                    t = it.get("target")
+                    if not isinstance(t, dict) or not isinstance(t.get("kind"), str) or not isinstance(t.get("id"), (str, int)):
+                        raise ValueError("Prüfziel fehlt oder hat ein falsches Format")
                     evd = slide_evidence(store, s["exhibit_id"])
                     ok = ({("document", str(x["id"])) for x in evd["sources"]} | {(x["kind"], str(x["id"])) for x in evd["data"]}
                           | {("number", str(x["id"])) for x in evd["numbers"]})
@@ -247,8 +296,9 @@ def pull(store: Store, fc, rid: int) -> dict:
                         raise ValueError("Quelle oder Datenpunkt gehört nicht zu dieser Folie")
                 res = rv.add(store, s["exhibit_id"], str(it.get("text") or ""), source="person", reviewer_ref=int(it["author"]),
                              review_id=rid, kind=kind if kind in ("comment", "shape", "check") else "comment", version=s["version"],
-                             target=target, verdict=it.get("verdict") if kind == "check" else None, note=it.get("note"),
-                             shape=it.get("shape") if kind == "shape" else None, external_id=f"fs:{rid}:{it['_id']}", actor="review-app",
+                             target=target, verdict=it.get("verdict") if kind == "check" else None, note=note,
+                             shape=shape, external_id=f"fs:{rid}:{it['_id']}", actor="review-app",
+                             weight=it.get("weight") if it.get("weight") in rv.WEIGHTS else None,
                              aspect="source" if kind == "check" and it.get("aspect") == "source" and target and target[0] == "document" else "usage")
                 upd = {"synced": True, "fundusId": res.get("ref"), "status": "open" if res.get("ref") else "recorded"}
                 if res.get("id"):
@@ -259,6 +309,14 @@ def pull(store: Store, fc, rid: int) -> dict:
                 continue
             except (ValueError, LookupError) as e:
                 why = str(e)
+            except sqlite3.OperationalError as e:      # locked database etc.: try again in the next cycle
+                store.db.rollback()
+                log.warning("review %s item %s: not pulled now (%s)", rid, it.get("_id"), e)
+                continue
+            except Exception as e:   # noqa: BLE001 – one malformed item must never stop the review's sync
+                store.db.rollback()
+                log.warning("review %s item %s rejected: %s: %s", rid, it.get("_id"), type(e).__name__, e)
+                why = "Beitrag hat ein ungültiges Format"
         writes.append(fc.w_merge(path, {"synced": True, "status": "rejected", "reply": f"Nicht übernommen: {why}"}))
         bad += 1
     fc.commit(writes)
@@ -270,8 +328,15 @@ def pull_progress(store: Store, fc, rid: int) -> int:
     active = {str(a["reviewer_id"]) for a in store.db.execute("SELECT reviewer_id FROM review_access WHERE review_id = ? AND revoked_at IS NULL", (rid,))}
     n = 0
     for d in fc.list(f"reviews/{rid}/progress"):
-        if d["_id"] in active:
-            n += rv.set_progress(store, rid, int(d["_id"]), d.get("slides") or [])["changed"]
+        if d["_id"] not in active:
+            continue
+        try:
+            sl = d.get("slides")
+            sl = [x for x in sl if isinstance(x, (int, str)) and not isinstance(x, bool)] if isinstance(sl, list) else []
+            n += rv.set_progress(store, rid, int(d["_id"]), sl)["changed"]
+        except Exception as e:   # noqa: BLE001 – one malformed progress document must not stop the sync
+            store.db.rollback()
+            log.warning("review %s progress %s skipped: %s: %s", rid, d["_id"], type(e).__name__, e)
     return n
 
 
@@ -295,6 +360,7 @@ def unpublish(store: Store, fc, row) -> dict:
 def cycle(store: Store, fc) -> dict:
     out = {"published": [], "pulled": 0, "pushed": 0, "unpublished": [], "errors": []}
     rows = store.db.execute("SELECT * FROM review WHERE id IN (SELECT DISTINCT review_id FROM review_access) ORDER BY id").fetchall()
+    rows = [r for r in rows if r["mode"] != "self"]                      # self-reviews never sync
     now = _now()
     for row in rows:
         rid = row["id"]
@@ -313,6 +379,9 @@ def cycle(store: Store, fc) -> dict:
                 out["pulled"] += pull(store, fc, rid)["pulled"] + pull_progress(store, fc, rid)
                 out["unpublished"].append(unpublish(store, fc, store.db.execute("SELECT * FROM review WHERE id = ?", (rid,)).fetchone()))
                 continue
+            # revocations and expiries first: a problem while pulling must never keep a revoked link alive
+            out["pushed"] += sync_access(store, fc, row)
+            row = store.db.execute("SELECT * FROM review WHERE id = ?", (rid,)).fetchone()
             out["pulled"] += pull(store, fc, rid)["pulled"] + pull_progress(store, fc, rid)
             row = store.db.execute("SELECT * FROM review WHERE id = ?", (rid,)).fetchone()   # progress may have finished someone
             out["pushed"] += sync_access(store, fc, row) + refresh_slides(store, fc, row) + push_ai(store, fc, rid)

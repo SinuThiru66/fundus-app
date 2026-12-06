@@ -23,7 +23,7 @@ export async function api(path, body) {
 
 export const STATUS = {
   open: ['offen', 'warning'], in_progress: ['in Arbeit', 'accent'], incorporated: ['eingearbeitet', 'success'],
-  answered: ['beantwortet', 'outline'], rejected: ['zurückgewiesen', 'outline'], decision: ['deine Entscheidung', 'danger'],
+  answered: ['beantwortet', 'outline'], rejected: ['zurückgewiesen', 'outline'], decision: ['deine Entscheidung', 'danger'], withdrawn: ['zurückgezogen', 'off'],
 };
 export const REVIEW_STATUS = { draft: ['wird veröffentlicht', 'outline'], open: ['läuft', 'accent'], completed: ['abgeschlossen, Links lesbar', 'success'], closed: ['abgeschlossen', 'off'] };
 export const GEMINI = { queued: 'Gemini: vorgemerkt', running: 'Gemini prüft', done: 'Gemini: fertig', failed: 'Gemini: fehlgeschlagen' };

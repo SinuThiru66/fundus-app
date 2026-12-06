@@ -2,6 +2,7 @@
 Description=Fundus – consistent database snapshot before the hourly restic run
 
 [Service]
+UMask=0077
 Type=oneshot
 WorkingDirectory=%h/Projects/Software/Fundus
 ExecStart=%h/Projects/Software/Fundus/.venv/bin/python -m fundus.snapshot_job

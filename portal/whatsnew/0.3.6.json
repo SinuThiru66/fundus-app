@@ -1,0 +1,96 @@
+{
+  "version": "0.3.6",
+  "welcome": {
+    "title": {"de": "Fundus 0.3.6 ist da", "en": "Fundus 0.3.6 is here"},
+    "text": {"de": "Sechs Neuerungen rund ums Prüfen deiner Folien – in einer Minute gezeigt.",
+             "en": "Six new features for reviewing your slides, shown in one minute."}
+  },
+  "features": [
+    {"de": "Selbst-Review", "en": "Self-review"},
+    {"de": "Urteil mit 1 · 2 · 3", "en": "Verdict with 1 · 2 · 3"},
+    {"de": "Zeichnen mit Pencil oder Maus", "en": "Drawing with Pencil or mouse"},
+    {"de": "Notizen unten oder seitlich", "en": "Notes below or alongside"},
+    {"de": "Eingang nach Herkunft", "en": "Inbox by source"},
+    {"de": "Eigene Punkte ändern", "en": "Edit your own points"}
+  ],
+  "steps": [
+    {
+      "route": "#folien",
+      "target": "[data-tour=\"pruefen\"]",
+      "side": "bottom",
+      "title": {"de": "Selbst-Review", "en": "Self-review"},
+      "text": {"de": "Geh einen Foliensatz selbst durch, ohne jemanden einzuladen: <b>Prüfen ▾ → Selbst-Review</b> oder Taste <kbd>D</kbd>. Fundus merkt sich, wo du stehst.",
+               "en": "Work through a slide set yourself, without inviting anyone: <b>Prüfen ▾ → Selbst-Review</b> or press <kbd>D</kbd>. Fundus remembers where you left off."}
+    },
+    {
+      "route": "@self-review",
+      "target": "[data-tour=\"sr-verdict\"]",
+      "side": "top",
+      "title": {"de": "Urteil mit 1 · 2 · 3", "en": "Verdict with 1 · 2 · 3"},
+      "text": {"de": "<kbd>1</kbd> passt, <kbd>2</kbd> überarbeiten, <kbd>3</kbd> streichen – dann geht es zur nächsten Folie. Gestrichenes liegt im Papierkorb, <kbd>⌘Z</kbd> holt es zurück.",
+               "en": "<kbd>1</kbd> fine, <kbd>2</kbd> revise, <kbd>3</kbd> cut – then on to the next slide. Cut slides go to the bin; <kbd>⌘Z</kbd> brings them back."},
+      "fallback": {
+        "route": "#folien",
+        "target": "[data-tour=\"pruefen\"]",
+        "text": {"de": "Im Selbst-Review urteilst du je Folie: <kbd>1</kbd> passt, <kbd>2</kbd> überarbeiten, <kbd>3</kbd> streichen. Gestrichenes liegt im Papierkorb und lässt sich zurückholen.",
+                 "en": "In a self-review you give each slide a verdict: <kbd>1</kbd> fine, <kbd>2</kbd> revise, <kbd>3</kbd> cut. Cut slides go to the bin and can be restored."}
+      }
+    },
+    {
+      "route": "@self-review",
+      "target": "[data-tour=\"sr-tools\"]",
+      "side": "bottom",
+      "title": {"de": "Zeichnen mit Pencil oder Maus", "en": "Drawing with Pencil or mouse"},
+      "text": {"de": "Rahmen <kbd>R</kbd>, Kreis <kbd>C</kbd>, Pfeil <kbd>A</kbd>, Stift <kbd>P</kbd> und Textnadel <kbd>T</kbd>. Mit dem Apple Pencil zeichnest du sofort, mit Finger oder Maus nach Wahl eines Werkzeugs.",
+               "en": "Rectangle <kbd>R</kbd>, circle <kbd>C</kbd>, arrow <kbd>A</kbd>, pen <kbd>P</kbd> and text pin <kbd>T</kbd>. The Apple Pencil draws straight away; finger or mouse once you pick a tool."},
+      "fallback": {
+        "route": "#folien",
+        "target": "[data-tour=\"pruefen\"]",
+        "text": {"de": "Im Selbst-Review markierst du direkt auf der Folie: Rahmen, Kreis, Pfeil, Stift und Textnadel. Mit dem Apple Pencil zeichnest du sofort, mit Finger oder Maus nach Wahl eines Werkzeugs.",
+                 "en": "In a self-review you mark up the slide itself: rectangle, circle, arrow, pen and text pin. The Apple Pencil draws straight away; finger or mouse once you pick a tool."}
+      }
+    },
+    {
+      "route": "@self-review",
+      "target": [".sr .rk-panel--dock > .rk-dock", "[data-tour=\"sr-notes\"]"],
+      "side": "top",
+      "title": {"de": "Notizen unten oder seitlich", "en": "Notes below or alongside"},
+      "text": {"de": "Der Notizbereich steht unten oder rechts (<kbd>L</kbd>), lässt sich ziehen, und das Feld wächst mit. Speichern mit <kbd>⌘ ↵</kbd>.",
+               "en": "The notes area sits below or to the right (<kbd>L</kbd>), can be resized, and the field grows as you type. Save with <kbd>⌘ ↵</kbd>."},
+      "fallback": {
+        "route": "#folien",
+        "target": "[data-tour=\"pruefen\"]",
+        "text": {"de": "Notizen im Selbst-Review stehen unten oder rechts, zur Folie oder zum ganzen Satz. Das Feld wächst mit, speichern mit <kbd>⌘ ↵</kbd>.",
+                 "en": "Self-review notes sit below or to the right, for the slide or the whole set. The field grows as you type; save with <kbd>⌘ ↵</kbd>."}
+      }
+    },
+    {
+      "route": "#pruefungen?t=offen",
+      "target": "[data-tour=\"inbox-von\"]",
+      "side": "bottom",
+      "title": {"de": "Eingang nach Herkunft", "en": "Inbox by source"},
+      "text": {"de": "Filtere die Prüfpunkte nach <b>Von</b>: deine eigenen aus dem Selbst-Review, Personen oder Gemini. Notizen zum ganzen Satz stehen zuoberst.",
+               "en": "Filter review points by <b>Von</b> (source): your own from a self-review, people or Gemini. Notes on the whole set come first."},
+      "fallback": {
+        "target": "a.nav__link--reviews",
+        "side": "right",
+        "text": {"de": "Unter <b>Prüfungen</b> filterst du die Punkte nach Herkunft: deine eigenen aus dem Selbst-Review, Personen oder Gemini.",
+                 "en": "Under <b>Prüfungen</b> you can filter points by source: your own from a self-review, people or Gemini."}
+      }
+    },
+    {
+      "route": "#heute",
+      "target": "[data-tour=\"heute-selfrev\"]",
+      "side": "bottom",
+      "title": {"de": "Eigene Punkte ändern", "en": "Edit your own points"},
+      "text": {"de": "Eigene offene Punkte bearbeitest du im Eingang mit <kbd>E</kbd> oder ziehst sie mit <kbd>Z</kbd> zurück. Ein offenes Selbst-Review wartet hier auf <b>Heute</b>.",
+               "en": "Edit your own open points in the inbox with <kbd>E</kbd>, or withdraw them with <kbd>Z</kbd>. An unfinished self-review waits for you here on <b>Heute</b>."},
+      "fallback": {
+        "target": "a.nav__link--today",
+        "side": "right",
+        "text": {"de": "Eigene offene Punkte bearbeitest du im Eingang mit <kbd>E</kbd> oder ziehst sie mit <kbd>Z</kbd> zurück. Ein offenes Selbst-Review wartet auf <b>Heute</b>.",
+                 "en": "Edit your own open points in the inbox with <kbd>E</kbd>, or withdraw them with <kbd>Z</kbd>. An unfinished self-review waits for you on <b>Heute</b>."}
+      }
+    }
+  ]
+}

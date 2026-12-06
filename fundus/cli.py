@@ -211,11 +211,16 @@ def cmd_exhibits(st: Store, a) -> int:
     from datetime import datetime
     from fundus import exhibits as ex
     args = a.args
+    if a.action == "tiers":
+        from fundus import image_tiers
+        _print(image_tiers.backfill(st, project=a.project, favorites=a.favorites, dry_run=a.dry_run))
+        return 0
     if a.action == "deck":
         from fundus import decks
         usage = ('deck set PROJECT NAME PNG|REF [PNG|REF …] [--title T] [--set S] [--pdf FILE] | deck list [PROJECT] | '
                  'deck show PROJECT/NAME|ID | deck delete PROJECT/NAME|ID | deck pdf FILE [--project P] [--name N] [--force] | '
-                 'deck pptx PROJECT/NAME|ID [--out FILE] [--version deck|current|verified] [--only-ready]')
+                 'deck pptx PROJECT/NAME|ID [--out FILE] [--version deck|current|verified] [--only-ready] | '
+                 'deck label PROJECT/NAME|ID "<short label, empty = remove>" | deck default PROJECT/NAME|ID [--off]')
         sub_, rest = (args[0], args[1:]) if args else ("list", [])
         if sub_ == "set" and len(rest) >= 3:
             _print(decks.set_sequence(st, rest[0], rest[1], rest[2:], title=a.title, set_ref=a.set, pdf=a.pdf, actor="cli"))
@@ -229,8 +234,20 @@ def cmd_exhibits(st: Store, a) -> int:
             _print(decks.import_pdf(st, rest[0], project=a.project, name=a.name, force=a.force, actor="cli"))
         elif sub_ == "pptx" and len(rest) == 1:
             _print(cmd_exhibits_pptx(st, a, deck=rest[0]))
+        elif sub_ == "label" and len(rest) in (1, 2):
+            _print(decks.set_label(st, rest[0], rest[1] if len(rest) == 2 else None, project=a.project, actor="cli"))
+        elif sub_ == "default" and len(rest) == 1:
+            _print(decks.set_default(st, rest[0], not a.off, project=a.project, actor="cli"))
         else:
             raise ValueError(usage)
+    elif a.action == "notes":
+        if len(args) != 1 or (a.text is None) == (not a.clear):
+            raise ValueError('notes REF --text "…" | notes REF --clear')
+        _print(ex.set_speaker_notes(st, args[0], None if a.clear else a.text, project=a.project, actor="cli"))
+    elif a.action == "notes-import":
+        if len(args) != 1 or not a.project:
+            raise ValueError("notes-import NOTES.md --project P [--set S] [--deck D] [--dry-run]")
+        _print(ex.import_notes(st, args[0], a.project, set_ref=a.set, deck=a.deck, actor="cli", dry_run=a.dry_run))
     elif a.action == "fold-versions":
         _print(ex.fold_script_versions(st, apply=a.apply))
     elif a.action == "sync":
@@ -544,6 +561,19 @@ def cmd_review(st: Store, a) -> int:
         if len(args) < 2:
             raise ValueError(f"review {act} EXHIBIT KIND:ID …")
         _print(rv.link_items(st, args[0], args[1:], remove=act == "unlink"))
+    elif act == "self":
+        from fundus import self_review as sr
+        sub, rest = (args[0], args[1:]) if args else (None, [])
+        if sub == "start":
+            if not rest:
+                raise ValueError("review self start PROJECT --slides … | --set … | --deck …")
+            _print(sr.start(st, rest[0], slides=a.slides, set_ref=a.set, deck=a.deck))
+        elif sub in ("show", "overview"):
+            if not rest:
+                raise ValueError(f"review self {sub} REVIEW")
+            _print(sr.state(st, rest[0]) if sub == "show" else sr.overview(st, rest[0]))
+        else:
+            raise ValueError("review self start | show | overview")
     elif act == "evidence":
         _print(rv.slide_evidence(st, one()))
     elif act == "check-links":
@@ -1008,12 +1038,15 @@ def main(argv=None) -> int:
 
     p = sub.add_parser("exhibits", help="slides/charts: import, sync, add, list, show, versions, share, policy, relink, set")
     p.add_argument("action", choices=("import", "sync", "add", "list", "show", "versions", "share", "unshare", "policy", "relink", "set",
-                                         "fold-versions", "deck", "lock", "unlock", "locks", "copy", "files"))
+                                         "fold-versions", "deck", "lock", "unlock", "locks", "copy", "files", "tiers",
+                                         "notes", "notes-import"))
     p.add_argument("args", nargs="*", help="import DIR | add HTML PNG | show/versions/share REF | policy set MODE|show | "
                                            "set create|list|show|folder|rename|sharing … (slide sets) | "
                                            "lock set|slide REF | unlock set|slide REF (interactive, Falk only) | locks [PROJECT] | "
                                            "copy slide REF [--set TARGET] [--slug S] [--folder REL] | copy set REF --title T --folder REL | "
-                                           "files deck:P/D|set:P/S|search:N|REF|PNG… [--version auto|current|verified] (slide files in order)")
+                                           "files deck:P/D|set:P/S|search:N|REF|PNG… [--version auto|current|verified] (slide files in order) | "
+                                           "deck label REF TEXT | deck default REF [--off] | notes REF --text T|--clear | "
+                                           "notes-import NOTES.md --project P [--set S] [--deck D] [--dry-run]")
     p.add_argument("--set", help="add/import/list: slide set slug (default for add/import: the set whose folder contains the PNG)")
     p.add_argument("--folder", action="append", help="set create: project-relative folder of the new set (repeatable)")
     p.add_argument("--slug", help="set create/rename: slug of the set (default: from the title)")
@@ -1041,6 +1074,12 @@ def main(argv=None) -> int:
     p.add_argument("--out", help="deck/set pptx: the .pptx file to write (default: <data dir>/exports/<project>-<name>-<timestamp>.pptx)")
     p.add_argument("--only-ready", action="store_true", help="deck/set pptx: export only slides with verification "
                                                              "confidence ≥ 2 (for final decks); the rest are listed as skipped")
+    p.add_argument("--favorites", action="store_true", help="tiers: only the favourite slide sets (and their decks)")
+    p.add_argument("--dry-run", action="store_true", dest="dry_run", help="tiers: count only, write nothing · "
+                                                                          "notes-import: report only")
+    p.add_argument("--off", action="store_true", help="deck default: remove the mark")
+    p.add_argument("--text", help="notes: the speaker notes of the slide (≤ 4000 characters)")
+    p.add_argument("--clear", action="store_true", help="notes: remove the speaker notes")
 
     p = sub.add_parser("photos", help="photo archive: import files/folders/decks, annotate with the local vision model, search")
     ps = p.add_subparsers(dest="photos_cmd", required=True)
@@ -1078,9 +1117,10 @@ def main(argv=None) -> int:
                                       "feedback, resolve, reopen, link, evidence, check-links")
     p.add_argument("action", choices=("share", "gemini", "run-gemini", "models", "sync", "unpublish", "list", "show", "invite", "revoke", "close", "people", "feedback",
                                       "resolve", "reopen", "link", "unlink", "evidence", "check-links",
-                                      "loop", "loop-status", "loop-stop"))
+                                      "loop", "loop-status", "loop-stop", "self"))
     p.add_argument("args", nargs="*", help="share/gemini: PROJECT; show/invite/revoke/close/check-links: REVIEW; "
-                                           "resolve: F-IDS…; reopen: F-ID; link/unlink: EXHIBIT KIND:ID…; evidence: EXHIBIT")
+                                           "resolve: F-IDS…; reopen: F-ID; link/unlink: EXHIBIT KIND:ID…; evidence: EXHIBIT; "
+                                           "self: start|show|overview; self start: PROJECT; self show|overview: REVIEW")
     p.add_argument("--slides", nargs="+", help="share/gemini: exhibit refs (marked slides)")
     p.add_argument("--set", help="share/gemini: slide set (id or slug)")
     p.add_argument("--deck", help="share/gemini: ordered deck (name or id)")
@@ -1114,7 +1154,7 @@ def main(argv=None) -> int:
     p.add_argument("datasets_cmd", choices=("add", "describe", "search", "show", "preview", "query", "update", "checked", "due", "crosswalk",
                                             "remove", "restore", "purge", "ask", "catalog", "locations", "fixity", "orphans",
                                             "at", "version", "convert-text", "assign", "unassign", "project",
-                                            "evict", "rehydrate", "evict-candidates", "link-sources"))
+                                            "evict", "rehydrate", "evict-candidates", "link-sources", "approve-recipe"))
     p.add_argument("args", nargs="*", help="add: files/folders · search: words · ask: a free-text question (local model) · "
                                            "show/preview/query/remove/restore: ref (query: ref SQL) · at: REF YYYY-MM-DD · "
                                            "version: REF N (with --valid-from/--valid-to/--version-label …) · convert-text: REF --spec FILE · "
@@ -1163,6 +1203,7 @@ def main(argv=None) -> int:
                    help="evict: also delete the registered source files in Fundus-Data (checksum must match) / a reference's folder")
     p.add_argument("--all-versions", action="store_true", help="evict: also the files of older versions")
     p.add_argument("--background", action="store_true", help="rehydrate: run as a background process (status in `datasets show`)")
+    p.add_argument("--all-current", action="store_true", help="approve-recipe: approve the commands all datasets have now")
     p.add_argument("--min-gb", type=float, default=5, help="evict-candidates: datasets with at least this many GB (default 5)")
     p.add_argument("--paths", action="store_true", help="evict-candidates: classify the folders of Fundus-Data instead (du)")
     p.add_argument("--root", help="evict-candidates --paths: folder to audit (default ~/Projects/Software/Fundus-Data)")
@@ -1227,6 +1268,10 @@ def main(argv=None) -> int:
     p.add_argument("--decide", action="append", default=[], metavar="GID=ACTION",
                    help="accept: accept | new_version | variant | skip for one slide")
     p.add_argument("--force", action="store_true", help="install-skill: replace local changes or a newer version")
+
+    p = sub.add_parser("devices", help="device tokens of the iPhone app (fundus.devices): list, create, revoke")
+    p.add_argument("dev_cmd", choices=("list", "create", "revoke"))
+    p.add_argument("arg", nargs="?", help="create: device name (e.g. \"Falks iPhone\") · revoke: device id")
 
     p = sub.add_parser("archive", help="archive of slides (fundus.archive): findable, not listed in their project")
     p.add_argument("archive_cmd", choices=("list", "archive", "unarchive"))
@@ -1569,9 +1614,17 @@ def main(argv=None) -> int:
                 _print(dsm.remove(st, args[0], restore=c == "restore", actor="cli"))
             elif c == "purge":
                 _print(dsm.purge_removed(st))
-            elif c in ("evict", "rehydrate", "evict-candidates", "link-sources"):     # storage-saving datasets
+            elif c in ("evict", "rehydrate", "evict-candidates", "link-sources", "approve-recipe"):     # storage-saving datasets
                 from fundus import dataset_storage as dst
-                if c == "link-sources":    # duplicates in Fundus-Data → symlinks to the stored copy (dry run without --apply)
+                if c == "approve-recipe":   # security review 6.12.2026: recipe commands run only after approval here
+                    if args == ["--all-current"] or a.all_current:
+                        ids = [r[0] for r in st.db.execute("SELECT id FROM dataset WHERE recipe IS NOT NULL OR script IS NOT NULL")]
+                        _print({"approved": [dst.approve_command(st, i) for i in ids if dst.recipe_command(dst.recipe_of(st, dsm._row(st, i)))]})
+                    elif len(args) == 1:
+                        _print(dst.approve_command(st, args[0]))
+                    else:
+                        raise ValueError("datasets approve-recipe REF | --all-current")
+                elif c == "link-sources":    # duplicates in Fundus-Data → symlinks to the stored copy (dry run without --apply)
                     res = dst.link_sources(st, apply=a.apply, ids=[int(x.split(":")[-1]) for x in args] or None)
                     _print({**res, "items": res["items"][:40]})
                 elif c == "evict":
@@ -1639,6 +1692,20 @@ def main(argv=None) -> int:
                 _print(pk.sent_list(st))
             else:
                 _print(pk.received_list(st))
+        elif a.cmd == "devices":
+            from fundus import devices
+            if a.dev_cmd == "list":
+                _print(devices.listing(st))
+            elif not a.arg:
+                raise ValueError("devices create: give a name · devices revoke: give the device id")
+            elif a.dev_cmd == "create":
+                d = devices.create(st, a.arg, actor="cli")
+                print(f"Gerät {d['id']} „{d['name']}“ angelegt.")
+                print("Schlüssel (nur einmal sichtbar – jetzt in die App übernehmen, er wird nirgends gespeichert):")
+                print(d["token"])
+                print(f"Kopplungslink: {d['pair_path']}")
+            else:
+                _print(devices.revoke(st, a.arg, actor="cli"))
         elif a.cmd == "archive":
             from fundus import archive
             if a.archive_cmd == "list":

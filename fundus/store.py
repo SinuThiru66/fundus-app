@@ -27,6 +27,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 
+BAD_URL = re.compile(r"(?i)(javascript|data|vbscript):")   # executable link targets, never stored as a source URL
+
 from fundus import config as _config
 from fundus import migrations
 from fundus import vocab
@@ -329,6 +331,8 @@ class Store:
         """Upsert a document. Matches on the normalised URL, else on DOI, else on title + publisher.
         Documents sharing a URL but with different `published` dates stay separate (survey editions on one
         landing page). `publisher` may be a name or an existing publisher id. Returns the document id."""
+        if url and BAD_URL.match(re.sub(r"[\x00-\x20\x7f-\x9f]", "", str(url))):
+            raise ValueError("url: no javascript:, data: or vbscript: addresses")     # security review 6.12.2026
         pid = None
         if publisher:
             exists = self.db.execute("SELECT id FROM publisher WHERE id = ?", (publisher,)).fetchone()

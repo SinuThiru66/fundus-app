@@ -573,6 +573,10 @@ def remove_member(store, team_id: str, email: str, confirm: bool = False, actor:
     _save_keys(cdir, team_id, keys)
     tdb.set_team(store, team_id, epoch=ep)
     tdb.upsert_member(store, team_id, uid, email, state="removed")
+    try:        # the old invitation goes too (a later invitation can be written fresh; the rules read only open ones)
+        sess.delete(f"cloud_team_invites/{team_id}_{uid}")
+    except cloud.CloudError:
+        pass
     freed = 0
     for g in locks:
         try:

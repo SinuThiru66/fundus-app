@@ -6,12 +6,15 @@
  * Hash: #pruefungen?t=entscheiden|offen|laufend|erledigt, #pruefungen?r=<id> (eine Prüfung).
  * Daten: GET /api/reviews, GET /api/reviews/<id>, POST /api/reviews/<id> {action}, GET /api/feedback?review|status,
  * GET /api/exhibits (Titel von Projekten und Foliensätzen).
+ * 0.3.6: Selbst-Reviews stehen unter „Laufende Prüfungen“ als „Selbst · 6/24“ mit „Fortsetzen“; ihr Detail ist die
+ * Übersicht im Selbst-Review (#selbstreview?r=<id>&o=1).
  */
 import { el, pageHead, card, emptyNote, dataTable, badge, confirmDialog, segmented } from '../lib/dom.js';
 import * as fmt from '../lib/fmt.js';
 import { api, feedbackItem, REVIEW_STATUS, GEMINI, linkField, progressRow } from './review-ui.js';
 import { openViewer } from './viewer.js';
 import { mount, flatten, nameIndex } from './pruefungen-inbox.js';
+import { continueHref, href as selfHref } from './selbstreview-start.js';
 
 const fullPng = (u) => (u ? u.replace(/\.preview\.png(\?|$)/, '.png$1') : u);
 /** Vorschaubild, das per Klick die Grossansicht öffnet (blättern über alle Bilder der Gruppe). */
@@ -82,6 +85,7 @@ export function render(root, ctx) {
   } else {
     tabsBox = el('div.ib-tabs');
     head = el('header.ib-head', el('h1', 'Prüfungen'), tabsBox, el('span.ib-keys', 'A übernehmen · R ablehnen · E eigene Vorgabe · J/K nächster'));
+    head.dataset.keys = 'A übernehmen · R ablehnen · E eigene Vorgabe · J/K nächster';
     body = el('div.ib-body');
     root.append(head, body);
   }
@@ -141,7 +145,8 @@ export function render(root, ctx) {
       if (!alive || tab !== t) return;
       items = data.done;
     }
-    inbox = mount(body, ctx, { tab: t, items, names: data.names, onChange: () => refreshInbox(true) });
+    inbox = mount(body, ctx, { tab: t, items, names: data.names, reviews: data.reviews, onChange: () => refreshInbox(true),
+      setHint: (txt) => { const k = head.querySelector('.ib-keys'); if (k) k.textContent = txt || head.dataset.keys; } });
     ctx.setStatus('ok', 'verbunden');
     poll(false, false, 60000);
   }
@@ -169,13 +174,17 @@ export function render(root, ctx) {
       const loops = arr(d.loops);
       const rs = arr(d.reviews);
       data.reviews = rs; data.loops = loops;
+      const self = (r) => r.mode === 'self';
       const cols = [
-        { key: 'title', label: 'Prüfung', render: (r) => el('a', { href: `#pruefungen?r=${r.id}` }, r.title) },
+        { key: 'title', label: 'Prüfung', render: (r) => (self(r) ? el('a', { href: continueHref(r) }, `Selbst-Review · ${r.scope_label ?? r.title}`)
+          : el('a', { href: `#pruefungen?r=${r.id}` }, r.title)) },
         { key: 'project', label: 'Projekt', render: (r) => data.names.project(r.project) },
         { key: 'slides', label: 'Folien', num: true, render: (r) => `${fmt.int(r.slides)} · ${SCOPE[r.scope] ?? r.scope}` },
-        { key: 'who', label: 'Prüft', render: (r) => kids(r.people ? `${fmt.plural(r.people, 'Person', 'Personen')}` : null,
-          r.gemini ? `Gemini (${GEMINI_SHORT[r.gemini] ?? r.gemini}${r.gemini === 'running' && r.gemini_progress ? ` ${r.gemini_progress.done ?? 0}/${r.gemini_progress.total ?? r.slides}` : ''})` : null).join(' · ') || '–' },
-        { key: 'progress', label: 'Fortschritt', render: (r) => arr(r.progress).length
+        { key: 'who', label: 'Prüft', render: (r) => self(r) ? `Selbst · ${fmt.int(r.self?.done ?? 0)}/${fmt.int(r.slides)}` : (kids(r.people ? `${fmt.plural(r.people, 'Person', 'Personen')}` : null,
+          r.gemini ? `Gemini (${GEMINI_SHORT[r.gemini] ?? r.gemini}${r.gemini === 'running' && r.gemini_progress ? ` ${r.gemini_progress.done ?? 0}/${r.gemini_progress.total ?? r.slides}` : ''})` : null).join(' · ') || '–') },
+        { key: 'progress', label: 'Fortschritt', render: (r) => self(r) ? (r.status === 'open'
+          ? el('span.rv-pmini', el('span.small', `Folie ${r.self?.pos || 1} von ${r.slides}`), ' ', el('a.btn.btn--small', { href: continueHref(r) }, 'Fortsetzen'))
+          : el('a.small', { href: selfHref(r.id) + '&o=1' }, 'Übersicht')) : arr(r.progress).length
           ? el('div.rv-pmini', arr(r.progress).map((p) => el('span.small', { title: `${p.name}: ${p.done} von ${p.total} Folien durchgesehen` },
             `${p.name.split(' ')[0]} ${p.percent} %`))) : '–' },
         { key: 'status', label: 'Status', render: (r) => {
@@ -189,7 +198,7 @@ export function render(root, ctx) {
       const newest = (a, b) => String(b.created_at ?? '').localeCompare(String(a.created_at ?? ''));
       const live = rs.filter(isRunning).sort(newest);
       const done = rs.filter((r) => !isRunning(r)).sort(newest);
-      const table = (list) => dataTable(cols, list, { compact: true, onRow: (r) => { location.hash = `#pruefungen?r=${r.id}`; } });
+      const table = (list) => dataTable(cols, list, { compact: true, onRow: (r) => { location.hash = self(r) ? (r.status === 'open' ? continueHref(r) : `${selfHref(r.id)}&o=1`) : `#pruefungen?r=${r.id}`; } });
       const sec = (title, sub, ...c) => el('section.ib-sec', el('div.ib-sec__head', el('h2', title), sub ? el('span.ib-note', sub) : null), ...c);
       body.replaceChildren(el('div.ib-run', ...kids(
         sec('Laufende Prüfungen', live.length ? 'Offen, Links gültig oder Gemini prüft gerade – neueste zuerst.' : null,
@@ -205,6 +214,7 @@ export function render(root, ctx) {
   function detail() {
     Promise.all([api(`/api/reviews/${rid}`), api(`/api/feedback?review=${rid}&status=all`), api('/api/reviewers')]).then(([r, fb, rvs]) => {
       if (!alive) return;
+      if (r.mode === 'self') { location.replace(`${selfHref(r.id)}&o=1`); return; }
       head.querySelector('h1').textContent = r.title;
       const [st, tone] = r.status === 'closed' && !arr(r.reviewers).length && r.gemini === 'done' ? ['fertig', 'success']
         : r.completed_at && r.status !== 'closed' ? REVIEW_STATUS.completed : REVIEW_STATUS[r.status] ?? [r.status, 'outline'];

@@ -1,0 +1,13 @@
+{
+  "name": "fundus-review-firestore-rules-test",
+  "private": true,
+  "description": "Firestore rules of Fundus Review (review-app/firestore.rules) against the local emulator",
+  "type": "module",
+  "scripts": {
+    "test": "firebase emulators:exec --only firestore --project demo-fundus-review --config ../../../review-app/firebase.json 'node --test rules.test.mjs'"
+  },
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "^4.0.1",
+    "firebase": "^11.0.0"
+  }
+}

@@ -54,7 +54,7 @@ def route_paths(server):
 
 def test_modules_and_labels():
     mods = {mod.name: mod for mod in modules.all_modules()}
-    assert set(mods) == {"research", "media", "cloud"}
+    assert set(mods) == {"research", "media", "cloud", "app"}
     assert mods["research"].label == "Forschung" and mods["media"].label == "Mediathek"
     assert mods["cloud"].label == "Fundus Cloud"
     assert mods["cloud"].on_start is not None                     # the poller moved with the module
@@ -66,7 +66,7 @@ def test_modules_and_labels():
 
 def test_enabled_respects_on_off_auto(db, files, tmp_path, monkeypatch):
     monkeypatch.setenv("FUNDUS_PHOTO_DIR", str(tmp_path / "photos"))
-    assert modules.enabled(m._store()) == {"research": False, "media": False, "cloud": False}   # 'auto', nothing in use
+    assert modules.enabled(m._store()) == {"research": False, "media": False, "cloud": False, "app": False}   # 'auto', nothing in use
     assert admin.modules(m._store()) == modules.enabled(m._store())                             # the portal agrees
 
     set_modes(files, module_research="on")

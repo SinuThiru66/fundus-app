@@ -1,0 +1,155 @@
+{
+  "version": "0.3.7",
+  "welcome": {
+    "title": {
+      "de": "Fundus 0.3.7 ist da",
+      "en": "Fundus 0.3.7 is here"
+    },
+    "text": {
+      "de": "Fundus bereitet deine Folien für die iPhone-App vor – sechs Neuerungen in einer Minute.",
+      "en": "Fundus gets your slides ready for the iPhone app – six new features in one minute."
+    }
+  },
+  "features": [
+    {
+      "de": "iPhone verbinden",
+      "en": "Connect an iPhone"
+    },
+    {
+      "de": "Geräte widerrufen",
+      "en": "Revoke devices"
+    },
+    {
+      "de": "Kurzname für Decks",
+      "en": "Short name for decks"
+    },
+    {
+      "de": "Standard-Deck",
+      "en": "Default deck"
+    },
+    {
+      "de": "Sprechernotizen",
+      "en": "Speaker notes"
+    },
+    {
+      "de": "Favoriten auf dem iPhone",
+      "en": "Favourites on the iPhone"
+    }
+  ],
+  "steps": [
+    {
+      "route": "#verwaltung?t=geraete",
+      "target": "[data-tour=\"geraete-add\"]",
+      "side": "bottom",
+      "title": {
+        "de": "iPhone verbinden",
+        "en": "Connect an iPhone"
+      },
+      "text": {
+        "de": "Unter <b>Verwaltung → Geräte</b> legst du einen Schlüssel für die iPhone-App an. Er erscheint nur einmal – gleich in die App übernehmen.",
+        "en": "Under <b>Verwaltung → Geräte</b> you create a key for the iPhone app. It is shown only once, so add it to the app straight away."
+      }
+    },
+    {
+      "route": "#verwaltung?t=geraete",
+      "target": [
+        "[data-tour=\"geraete-revoke\"]",
+        "[data-tour=\"geraete-add\"]"
+      ],
+      "side": "left",
+      "title": {
+        "de": "Geräte widerrufen",
+        "en": "Revoke devices"
+      },
+      "text": {
+        "de": "Jedes Gerät hat seinen eigenen Schlüssel. <b>Widerrufen</b> sperrt ein verlorenes iPhone sofort, die anderen arbeiten weiter.",
+        "en": "Each device has its own key. <b>Widerrufen</b> locks a lost iPhone at once; the others keep working."
+      }
+    },
+    {
+      "route": "#folien",
+      "target": "[data-tour=\"deck-menu\"]",
+      "side": "bottom",
+      "title": {
+        "de": "Kurzname für Decks",
+        "en": "Short name for decks"
+      },
+      "text": {
+        "de": "Über <b>⋯</b> neben dem Deck gibst du ihm einen Kurznamen wie „Handout“. Die App zeigt ihn statt des langen Titels.",
+        "en": "Use <b>⋯</b> next to the deck to give it a short name such as “Handout”. The app shows it instead of the long title."
+      },
+      "fallback": {
+        "route": "#folien",
+        "target": "[data-tour=\"pruefen\"]",
+        "text": {
+          "de": "Wähle ein Deck und öffne <b>⋯</b> daneben: Dort gibst du ihm einen Kurznamen wie „Handout“, den die App anzeigt.",
+          "en": "Pick a deck and open <b>⋯</b> next to it to give it a short name such as “Handout”, which the app shows."
+        }
+      }
+    },
+    {
+      "route": "#folien",
+      "target": "[data-tour=\"deck-menu\"]",
+      "side": "bottom",
+      "title": {
+        "de": "Standard-Deck",
+        "en": "Default deck"
+      },
+      "text": {
+        "de": "Im selben Menü machst du ein Deck zum <b>Standard</b>. Die App öffnet den Foliensatz dann in dieser Reihenfolge.",
+        "en": "In the same menu you make a deck the <b>default</b>. The app then opens the slide set in that order."
+      },
+      "fallback": {
+        "route": "#folien",
+        "target": "[data-tour=\"pruefen\"]",
+        "text": {
+          "de": "Im Menü <b>⋯</b> neben einem Deck machst du es zum Standard. Die App öffnet den Foliensatz dann in dieser Reihenfolge.",
+          "en": "In the <b>⋯</b> menu next to a deck you make it the default. The app then opens the slide set in that order."
+        }
+      }
+    },
+    {
+      "route": "#folien",
+      "target": "[data-tour=\"insp-notes\"]",
+      "side": "left",
+      "title": {
+        "de": "Sprechernotizen",
+        "en": "Speaker notes"
+      },
+      "text": {
+        "de": "Im Inspektor einer Folie schreibst du, was du dazu sagen willst. Die Notiz erscheint beim Präsentieren in der App.",
+        "en": "In a slide's inspector you write what you want to say about it. The note appears in the app while you present."
+      },
+      "fallback": {
+        "route": "#folien",
+        "target": ".fg-tile-wrap",
+        "text": {
+          "de": "Öffne eine Folie im Inspektor: Unter <b>Sprechernotiz</b> schreibst du, was du sagen willst. Die App zeigt es beim Präsentieren.",
+          "en": "Open a slide in the inspector: under <b>Sprechernotiz</b> you write what you want to say. The app shows it while you present."
+        },
+        "side": "right"
+      }
+    },
+    {
+      "route": "#folien",
+      "target": ".fh-star",
+      "side": "bottom",
+      "title": {
+        "de": "Favoriten auf dem iPhone",
+        "en": "Favourites on the iPhone"
+      },
+      "text": {
+        "de": "Der Stern neben dem Titel eines Foliensatzes gilt auch in der iPhone-App, dort stehen Favoriten oben. Was du in der App markierst, kommt hierher zurück.",
+        "en": "The star next to a slide set's title also applies in the iPhone app, where favourites come first. What you mark in the app comes back here."
+      },
+      "fallback": {
+        "route": "#folien",
+        "target": "a.nav__link--today",
+        "text": {
+          "de": "Der Stern neben dem Titel eines Foliensatzes gilt auch in der iPhone-App, dort stehen Favoriten oben.",
+          "en": "The star next to a slide set's title also applies in the iPhone app, where favourites come first."
+        }
+      }
+    }
+  ]
+}

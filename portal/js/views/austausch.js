@@ -170,23 +170,13 @@ function sidePanel(s, d) {
 }
 
 function skillBox(d, ctx, reload) {
+  // Sicherheitsprüfung 6.12.2026: Ein Skill enthält Skripte, die später laufen – Installation nur im Terminal.
   const sk = d.skill;
   const ver = (sk.version ?? '').slice(0, 10);
-  const btn = el('button.btn.btn--small', { type: 'button' }, 'Skill installieren …');
   const state = sk.up_to_date ? 'bei dir schon installiert' : sk.local_changes ? 'bei dir mit eigenen Änderungen' : sk.local_newer ? 'bei dir neuer' : sk.installed_version ? `bei dir ${String(sk.installed_version).slice(0, 10)}` : 'bei dir nicht installiert';
-  btn.disabled = !!sk.up_to_date;
-  btn.addEventListener('click', async () => {
-    const force = !!(sk.local_changes || sk.local_newer);
-    const text = force ? `Dein mck-exhibit-Skill ${sk.local_changes ? 'hat eigene, nicht festgehaltene Änderungen' : 'ist neuer als der im Paket'}. Ersetzen? Der bisherige Ordner bleibt als Sicherung daneben.`
-      : `Den mck-exhibit-Skill ${ver} aus dem Paket nach ${sk.target} installieren? Ein bestehender Ordner bleibt als Sicherung daneben. Nichts davon wird ausgeführt.`;
-    if (!await confirmDialog({ title: 'Skill installieren?', text, confirmLabel: force ? 'Trotzdem ersetzen' : 'Installieren' })) return;
-    try {
-      const r = await api(`/api/received/${d.id}`, { action: 'install_skill', force });
-      ctx.toast(r.installed ? `Skill ${String(r.version).slice(0, 10)} installiert.` : `Nicht installiert: ${r.reason}`, 6000);
-      reload();
-    } catch (e) { ctx.toast(`Nicht installiert: ${e.message}`, 7000); }
-  });
-  return el('p.small.rx-skill', `Enthält den mck-exhibit-Skill (Stand ${ver}${sk.date ? `, ${fmt.date(sk.date)}` : ''}) – ${state}. `, btn);
+  return el('p.small.rx-skill', `Enthält den mck-exhibit-Skill (Stand ${ver}${sk.date ? `, ${fmt.date(sk.date)}` : ''}, Angabe des Absenders) – ${state}. `,
+    sk.up_to_date ? '' : el('span.muted', 'Er enthält Skripte, die später ausgeführt werden. Prüfen und installieren nur im Terminal: ',
+      el('code', `fundus package install-skill ${d.id}`)));
 }
 
 async function acceptDialog(d, ctx, reload) {

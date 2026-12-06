@@ -448,7 +448,7 @@ def test_portal_api(env):
         code, _ = call(m, m.received_api, "POST", f"/api/received/{rid}", body={"action": "reject"}, path_params={"rid": rid})
         assert code == 400
         code, _ = call(m, m.received_api, "POST", f"/api/received/{rid}", body={"action": "install_skill"}, path_params={"rid": rid})
-        assert code == 404                       # no skill in this package
+        assert code == 403                       # skills only from the terminal (security review 6.12.2026)
         m.configure(a.path)
         code, sent = call(m, m.sent_api, path="/api/sent")
         assert code == 200 and sent["items"][0]["recipients"] == ["Anna"]

@@ -20,7 +20,7 @@ class FakeFirebase:
     matter for the flow (own documents only, packages visible to sender and recipients)."""
 
     def __init__(self):
-        self.users, self.docs, self.blobs, self.calls = {}, {}, {}, []
+        self.users, self.docs, self.blobs, self.calls, self.downloads = {}, {}, {}, [], []
 
     def _uid(self, headers):
         auth = (headers or {}).get("Authorization", "")
@@ -31,7 +31,7 @@ class FakeFirebase:
     def _err(self, code, msg):
         raise cloud.HttpError(code, msg)
 
-    def __call__(self, method, url, *, body=None, data=None, headers=None, out=None, timeout=120):
+    def __call__(self, method, url, *, body=None, data=None, headers=None, out=None, timeout=120, max_bytes=None):
         self.calls.append((method, url.split("?")[0]))
         u = urllib.parse.urlsplit(url)
         qs = urllib.parse.parse_qs(u.query)
@@ -89,8 +89,10 @@ class FakeFirebase:
                         if "." in m:
                             top, key = m.split(".", 1)
                             d[top] = {**(d.get(top) or {}), key.strip("`"): new[top][key.strip("`")]}
-                        else:
+                        elif m in new:
                             d[m] = new[m]
+                        else:                       # in the mask, absent from the data: Firestore deletes the field
+                            d.pop(m, None)
                     self.docs[path] = d
                 else:
                     self.docs[path] = new
@@ -113,6 +115,9 @@ class FakeFirebase:
             if name not in self.blobs:
                 self._err(404, "Not Found")
             if method == "GET":
+                self.downloads.append(name)
+                if max_bytes is not None and len(self.blobs[name]) > max_bytes:
+                    raise cloud.CloudError(f"Download größer als {max_bytes} Bytes – abgebrochen")
                 with open(out, "wb") as f:
                     f.write(self.blobs[name])
                 return None
@@ -206,8 +211,13 @@ def test_connect_register_then_second_machine(tmp_path, fake):
     assert fake.docs[f"cloud_directory/{cc.email_hash('alice@example.invalid')}"]["uid"] == r["uid"]
     # the recovery code unwraps the same identity
     ident = cc.unwrap(rec["wrapped_recovery"], cc.recovery_key(r["recovery_code"]))
-    # … and with it the post-quantum keys (wrapped under the X25519 secret key, so the same recovery path works)
-    ident = cc.add_pq(ident, cloud.pq.unwrap_pq(rec["wrapped_pq"], ident["box_sk"]))
+    # the post-quantum keys are wrapped under the password key only (format 2, finding M3): the X25519 secret key from the
+    # recovery path does not open them, the password does; the old format-1 field is never written
+    assert "wrapped_pq" not in rec and rec["wrapped_pq_pw"].startswith("v2:")
+    with pytest.raises(cc.CryptoError):
+        cloud.pq.legacy_unwrap_pq(rec["wrapped_pq_pw"], ident["box_sk"])
+    wk = cc.derive("ein langes Passwort 1", "alice@example.invalid", FAST)[1]
+    ident = cc.add_pq(ident, cloud.pq.unwrap_pq_pw(rec["wrapped_pq_pw"], wk, r["uid"]))
     assert ident["fingerprint_pq"] == r["fingerprint"] and ident["fingerprint"] == r["fingerprint_classic"]
     assert r["post_quantum"] and ident["kem_pk"] == rec["kem_pk"] and ident["dsa_pk"] == rec["dsa_pk"]
     assert "kem_sk" not in json.dumps(rec, default=str) and "dsa_seed" not in json.dumps(rec, default=str)
@@ -298,7 +308,7 @@ def test_key_change_holds_package_until_accepted(tmp_path, fake, pkg):
                                       "dsa_pk", "fingerprint_pq")})
     cc.write_private(ca / "identity.json", ident)
     key = f"cloud_directory/{cc.email_hash('a@example.invalid')}"
-    pqr = cloud._pq_record(ident, ident["uid"])
+    pqr = cloud._pq_record(ident, ident["uid"], b"\0" * 32)
     fake.docs[key].update({**{k: new[k] for k in ("box_pk", "sign_pk", "fingerprint")},
                            **{k: pqr[k] for k in ("kem_pk", "dsa_pk", "pq_binding", "fingerprint_pq")}})
     cloud.share(sa, ["exhibit:1"], ["b@example.invalid"])
@@ -343,6 +353,41 @@ def test_expired_packages_are_cleaned(tmp_path, fake, pkg):
     fake.docs[f"cloud_packages/{res['package_id']}"]["expires"] = datetime.now(timezone.utc) - timedelta(days=1)
     assert cloud.poll(sb)["received"] == []
     assert cloud.poll(sa)["cleaned"] == 1 and not fake.blobs
+
+
+def test_unconfirmed_sender_big_package_waits_for_confirmation(tmp_path, fake, pkg, monkeypatch):
+    """Security review Dec 2026: packages of unconfirmed senders above the cap are not downloaded at all; confirming the
+    contact sets them back to 'pending' and the next poll takes them in."""
+    monkeypatch.setattr(cloud, "UNCONFIRMED_MAX_BYTES", 1000)
+    sa, sb = _store(tmp_path, "a"), _store(tmp_path, "b")
+    cloud.connect(cloud.cloud_dir(sa), "a@example.invalid", "passwort-alice-1")
+    cloud.connect(cloud.cloud_dir(sb), "b@example.invalid", "passwort-bob-12")
+    res = cloud.share(sa, ["exhibit:1"], ["b@example.invalid"])
+    assert fake.docs[f"cloud_packages/{res['package_id']}"]["size"] > 1000
+    out = cloud.poll(sb)
+    assert out["received"] == [] and out["held"][0]["state"] == "held_unconfirmed" and not out["errors"]
+    assert not fake.downloads and not pkg.received
+    assert "picked_up" not in fake.docs[f"cloud_packages/{res['package_id']}"] or \
+        not fake.docs[f"cloud_packages/{res['package_id']}"]["picked_up"]
+    log = cloud.inbox(cloud.cloud_dir(sb))["packages"][0]
+    assert log["state"] == "held_unconfirmed" and "MB" in log["error"]
+    assert cloud.poll(sb)["held"] == []                      # skipped while unconfirmed, no new work every poll
+    cloud.set_contact(cloud.cloud_dir(sb), "a@example.invalid", "confirm")
+    assert cloud.inbox(cloud.cloud_dir(sb))["packages"][0]["state"] == "pending"
+    out = cloud.poll(sb)
+    assert len(out["received"]) == 1 and out["received"][0]["confirmed"] is True and len(pkg.received) == 1
+
+
+def test_unconfirmed_sender_lying_about_size_is_cut_off(tmp_path, fake, pkg, monkeypatch):
+    monkeypatch.setattr(cloud, "UNCONFIRMED_MAX_BYTES", 1000)
+    sa, sb = _store(tmp_path, "a"), _store(tmp_path, "b")
+    cloud.connect(cloud.cloud_dir(sa), "a@example.invalid", "passwort-alice-1")
+    cloud.connect(cloud.cloud_dir(sb), "b@example.invalid", "passwort-bob-12")
+    res = cloud.share(sa, ["exhibit:1"], ["b@example.invalid"])
+    fake.docs[f"cloud_packages/{res['package_id']}"]["size"] = 10          # the mailbox entry claims a tiny package
+    out = cloud.poll(sb)
+    assert out["received"] == [] and "größer" in out["errors"][0]["error"] and not pkg.received
+    assert not list((cloud.cloud_dir(sb) / "tmp").glob("*/*"))
 
 
 def test_mcp_tool_and_rest(tmp_path, fake, pkg, monkeypatch):
@@ -392,3 +437,84 @@ def test_mcp_tool_and_rest(tmp_path, fake, pkg, monkeypatch):
         assert code == 200 and json.loads(m.fundus_cloud("status"))["connected"] is False
     finally:
         m.configure(m.DEFAULT_DB)
+
+
+def test_legacy_pq_wrapping_is_rotated_on_connect(tmp_path, fake, pkg):
+    """Finding M3: an account with the format-1 wrapped_pq (PQ seeds under the X25519 secret key) gets fresh PQ keys on
+    the next connect; the legacy field disappears, contacts take the new keys over through the Ed25519 binding, and a
+    package sealed to the old ML-KEM key before the rotation still opens."""
+    sa, sb = _store(tmp_path, "a"), _store(tmp_path, "b")
+    ca, cb = cloud.cloud_dir(sa), cloud.cloud_dir(sb)
+    ra = cloud.connect(ca, "a@example.invalid", "passwort-alice-1")
+    cloud.connect(cb, "b@example.invalid", "passwort-bob-12")
+    # turn a's record into a 0.3.5–0.3.7.1 one: format 1 only
+    old = json.loads((ca / "identity.json").read_text())
+    rec = fake.docs[f"cloud_users/{ra['uid']}"]
+    rec["wrapped_pq"] = cloud.pq.legacy_wrap_pq(old)
+    del rec["wrapped_pq_pw"]
+    cloud.lookup(cb, ["a@example.invalid"])
+    cloud.set_contact(cb, "a@example.invalid", "confirm")
+    cloud.share(sb, ["exhibit:1"], ["a@example.invalid"])           # in flight, sealed to a's old ML-KEM key
+    cloud.disconnect(ca)
+    r = cloud.connect(ca, "a@example.invalid", "passwort-alice-1")
+    assert r["pq_keys"] == "rotated" and r["fingerprint"] != ra["fingerprint"]
+    assert r["fingerprint_classic"] == ra["fingerprint_classic"]
+    rec = fake.docs[f"cloud_users/{ra['uid']}"]
+    assert "wrapped_pq" not in rec and rec["wrapped_pq_pw"].startswith("v2:")
+    new = json.loads((ca / "identity.json").read_text())
+    assert new["kem_pk"] != old["kem_pk"] and new["dsa_pk"] != old["dsa_pk"] and new["kem_sk_prev"] == [old["kem_sk"]]
+    assert rec["kem_pk"] == new["kem_pk"] and cloud.status(ca)["fingerprint"] == new["fingerprint_pq"] == r["fingerprint"]
+    d = fake.docs[f"cloud_directory/{cc.email_hash('a@example.invalid')}"]
+    assert d["kem_pk"] == new["kem_pk"] and d["fingerprint_pq"] == r["fingerprint"]
+    # the package sealed before the rotation opens with the previous key
+    out = cloud.poll(sa)
+    assert len(out["received"]) == 1 and not out["errors"]
+    # b takes the new keys over without a key-change warning; the confirmation stays, the shown fingerprint follows
+    c = cloud.lookup(cb, ["a@example.invalid"])["recipients"][0]
+    assert not c["key_changed"] and c["confirmed"] and c["fingerprint"] == r["fingerprint"]
+    with cloud._db(cb) as con:
+        row = dict(con.execute("SELECT * FROM contact WHERE email = 'a@example.invalid'").fetchone())
+    assert row["kem_pk"] == new["kem_pk"] and row["dsa_pk"] == new["dsa_pk"]
+    # a's packages signed with the new ML-DSA key verify at b
+    cloud.share(sa, ["exhibit:2"], ["b@example.invalid"])
+    got = cloud.poll(sb)
+    assert len(got["received"]) == 1 and got["received"][0]["confirmed"] is True
+    # a second machine / next connect: format 2 is read, nothing rotates, the previous key comes along
+    r2 = cloud.connect(tmp_path / "m2" / "cloud", "a@example.invalid", "passwort-alice-1")
+    assert "pq_keys" not in r2 and r2["fingerprint"] == r["fingerprint"]
+    assert json.loads((tmp_path / "m2" / "cloud" / "identity.json").read_text())["kem_sk_prev"] == [old["kem_sk"]]
+
+
+def test_account_from_before_035_gets_pq_keys_in_format2(tmp_path, fake):
+    ra = cloud.connect(tmp_path / "m1" / "cloud", "a@example.invalid", "passwort-alice-1")
+    rec = fake.docs[f"cloud_users/{ra['uid']}"]
+    for k in ("kem_pk", "dsa_pk", "pq_binding", "fingerprint_pq", "wrapped_pq_pw"):
+        del rec[k]
+    r = cloud.connect(tmp_path / "m2" / "cloud", "a@example.invalid", "passwort-alice-1")
+    assert r["pq_keys"] == "added" and r["post_quantum"] and r["fingerprint_classic"] == ra["fingerprint_classic"]
+    rec = fake.docs[f"cloud_users/{ra['uid']}"]
+    assert "wrapped_pq" not in rec and rec["wrapped_pq_pw"].startswith("v2:")
+    cloud.pq.verify_binding(ra["uid"], rec)
+    # the stored copy opens with the password only
+    wk = cc.derive("passwort-alice-1", "a@example.invalid", FAST)[1]
+    assert cloud.pq.unwrap_pq_pw(rec["wrapped_pq_pw"], wk, ra["uid"])["kem_pk"] == rec["kem_pk"]
+    with pytest.raises(cc.CryptoError):
+        cloud.pq.unwrap_pq_pw(rec["wrapped_pq_pw"], cc.derive("falsches Passwort 12", "a@example.invalid", FAST)[1],
+                              ra["uid"])
+    r3 = cloud.connect(tmp_path / "m3" / "cloud", "a@example.invalid", "passwort-alice-1")
+    assert "pq_keys" not in r3 and r3["fingerprint"] == r["fingerprint"]
+
+
+def test_connect_refused_record_says_update(tmp_path, fake, monkeypatch):
+    # Fundus Cloud answers 403 when the account record does not match its rules (an installation older than the rules,
+    # e.g. 0.3.5 writing the format-1 PQ field after 0.3.7.2): the user gets a hint to update, not a bare HTTP 403
+    real = cloud.Session.put
+
+    def refuse(self, path, data, **kw):
+        if path.startswith("cloud_users/"):
+            raise cloud.HttpError(403, "Missing or insufficient permissions.")
+        return real(self, path, data, **kw)
+    monkeypatch.setattr(cloud.Session, "put", refuse)
+    with pytest.raises(cloud.CloudError, match="aktualisieren") as ei:
+        cloud.connect(tmp_path / "c", "bob@example.invalid", "ein langes Passwort 2")
+    assert not isinstance(ei.value, cloud.HttpError)

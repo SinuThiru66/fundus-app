@@ -1,6 +1,7 @@
 /**
  * Ansicht „Verwaltung“ (#verwaltung, Zahnrad unten in der Seitenleiste): Reiter Lokales Modell, Gemini, Allgemein
- * (admin-settings.js, /api/admin/settings), Fundus Cloud (unten) und System (/api/admin/system). Reiter im Hash: ?t=llm.
+ * (admin-settings.js, /api/admin/settings), Fundus Cloud (unten), Geräte der iPhone-App (devices-ui.js, /api/admin/devices)
+ * und System (/api/admin/system). Reiter im Hash: ?t=llm.
  *
  * Fundus Cloud (fundus/cloud.py):
  * - Verbinden mit E-Mail und Passwort (gibt es das Konto, wird angemeldet, sonst angelegt). Die E-Mail wird nicht
@@ -14,13 +15,16 @@ import { el, pageHead, card, emptyNote, badge, confirmDialog } from '../lib/dom.
 import * as fmt from '../lib/fmt.js';
 import { cloudApi, fpWords } from './cloud-ui.js';
 import { renderSettings, renderSystem } from './admin-settings.js';
+import { renderDevices } from './devices-ui.js';
 import { segmented } from '../lib/dom.js';
+import { openWhatsNew, fetchVersion } from '../lib/whatsnew.js';
 
 const TABS = [
   { value: 'llm', label: 'Sprachmodell', group: 'llm' },
   { value: 'gemini', label: 'Gemini', group: 'gemini' },
   { value: 'allgemein', label: 'Allgemein', group: 'general' },
   { value: 'cloud', label: 'Fundus Cloud' },
+  { value: 'geraete', label: 'Geräte' },
   { value: 'system', label: 'System' },
 ];
 
@@ -30,12 +34,17 @@ export function render(root, ctx) {
   const tabs = segmented(TABS.map(({ value, label }) => ({ value, label })), tab.value,
     (v) => { location.hash = v === TABS[0].value ? '#verwaltung' : `#verwaltung?t=${v}`; }, 'Bereich');
   tabs.el.classList.add('dk-tabs');
+  // „Was ist neu?“ (0.3.6): die Tour der laufenden Version wieder öffnen
+  const wn = el('button.btn.btn--ghost.btn--small', { type: 'button', title: 'Kurze Tour durch die Neuerungen dieser Version' }, 'Was ist neu?');
+  wn.addEventListener('click', () => openWhatsNew().then((ok) => { if (!ok) ctx.toast('Für diese Version gibt es keine Tour.'); }));
+  fetchVersion().then((ver) => { if (ver && wn.isConnected) wn.textContent = `Was ist neu in ${ver}?`; });
   root.append(pageHead({ title: 'Verwaltung', accent: 'Verwaltung',
-    lede: 'Einstellungen dieses Fundus: Sprachmodell (lokal oder extern) und Gemini ein- und ausschalten, einrichten und testen; Name und Adresse, Fundus Cloud, Systemzustand.' }), tabs.el);
+    lede: 'Einstellungen dieses Fundus: Sprachmodell (lokal oder extern) und Gemini ein- und ausschalten, einrichten und testen; Name und Adresse, Fundus Cloud, Geräte der iPhone-App, Systemzustand.' }), el('div.ad-whatsnew', wn), tabs.el);
   const body = el('div.ad-body');
   root.append(body);
   if (tab.group) return renderSettings(body, ctx, tab.group);
   if (tab.value === 'system') return renderSystem(body, ctx);
+  if (tab.value === 'geraete') return renderDevices(body, ctx);
   return renderCloud(body, ctx);
 }
 
@@ -43,7 +52,8 @@ const arr = (v) => (Array.isArray(v) ? v : []);
 /** Zeiten vom Server: „YYYY-MM-DD HH:MM:SS“ in UTC oder ISO mit Zone. */
 const when = (s) => { if (!s) return '–'; const t = String(s); return fmt.dateTime(t.includes(' ') ? `${t.replace(' ', 'T')}Z` : t); };
 const STATE = { uploading: ['wird hochgeladen', ''], sent: ['im Postfach', ''], delivered: ['abgeholt', 'ok'], expired: ['abgelaufen', 'warn'],
-  failed: ['fehlgeschlagen', 'danger'], received: ['erhalten', 'ok'], held_key: ['zurückgehalten: Schlüssel geändert', 'danger'], pending: ['wartet', ''] };
+  failed: ['fehlgeschlagen', 'danger'], received: ['erhalten', 'ok'], held_key: ['zurückgehalten: Schlüssel geändert', 'danger'],
+  held_unconfirmed: ['zurückgehalten: Absender unbestätigt', 'warn'], pending: ['wartet', ''] };
 
 function renderCloud(root, ctx) {
   let alive = true;
@@ -72,7 +82,7 @@ function renderCloud(root, ctx) {
       try {
         const r = await cloudApi('poll', {});
         const n = arr(r.received).length, h = arr(r.held).length, e = arr(r.errors).length;
-        ctx.toast(r.busy ? 'Abholung läuft gerade schon.' : `${fmt.int(n)} ${n === 1 ? 'Paket' : 'Pakete'} erhalten${h ? `, ${h} zurückgehalten (Schlüssel geändert)` : ''}${e ? `, ${e} Fehler` : ''}.`, 5000);
+        ctx.toast(r.busy ? 'Abholung läuft gerade schon.' : `${fmt.int(n)} ${n === 1 ? 'Paket' : 'Pakete'} erhalten${h ? `, ${h} zurückgehalten (Schlüssel geändert oder Absender unbestätigt)` : ''}${e ? `, ${e} Fehler` : ''}.`, 5000);
         load();
       } catch (e) { ctx.toast(`Abholen fehlgeschlagen: ${e.message}`, 6000); }
       pollBtn.disabled = false;
@@ -86,6 +96,9 @@ function renderCloud(root, ctx) {
     statusCard.replaceChildren(card({ title: 'Fundus Cloud', accent: 'Cloud', tools: [badge('verbunden', 'ok')] },
       el('dl.cl-dl',
         el('dt', 'Konto'), el('dd', el('strong', st.email)),
+        el('dt', 'Verschlüsselung'), el('dd', st.post_quantum
+          ? [badge('quantensicher', 'ok'), el('p.small.muted', 'Hybrid: X25519 + ML-KEM-768 zum Verschlüsseln, Ed25519 + ML-DSA-65 zum Unterschreiben.')]
+          : [badge('klassisch', 'warn'), el('p.small.muted', 'Konto von vor 0.3.5. Einmal trennen und mit E-Mail und Passwort neu verbinden, dann kommen die quantensicheren Schlüssel dazu.')]),
         el('dt', 'Fingerabdruck'), el('dd', fpWords(st.fingerprint), el('p.small.muted', 'Diese sechs Wörter liest du deinen Kontakten am Telefon vor; sie vergleichen sie mit ihrer Anzeige.')),
         el('dt', 'Postfach'), el('dd', `${fmt.int(inN)} erhalten · ${fmt.int(outN)} gesendet · abgeholt wird alle ${fmt.int(Math.round((st.poll_seconds ?? 180) / 60))} Minuten`,
           el('br'), el('span.small.muted', `zuletzt ${st.last_poll ? when(st.last_poll) : 'noch nie'}`)),

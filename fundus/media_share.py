@@ -448,9 +448,14 @@ def _received_folder(store: Store, sender: str, f: dict, parent_id: int | None, 
     return row["id"]
 
 
-def _insert_photo(store: Store, e: dict, sender: str, now: str) -> int:
+def _insert_photo(store: Store, e: dict, sender: str, now: str, confirmed: bool = True) -> int:
+    """confirmed=False (sender's fingerprint not compared yet): the sender's rights and its 'confirmed' captions and tags
+    are not trusted – consent unknown, usage internal, status new, tags proposed (photos.cleared_sql excludes it from
+    teaching and external use)."""
     m, rt = e["meta"], e["rights"]
-    status = m.get("status") if m.get("status") in ("annotated", "confirmed") else "new"
+    if not confirmed:
+        rt = {**rt, "consent": "unknown", "usage": "internal"}
+    status = m.get("status") if confirmed and m.get("status") in ("annotated", "confirmed") else "new"
     cols = {"sha": e["sha"], "ext": e["ext"], "media": e["media"] if e["media"] in ph.MEDIA else "photo",
             "source_path": f"Fundus Cloud: {sender}", "received_from": sender, "received_at": now,
             "credit": rt.get("credit"), "status": status,
@@ -466,7 +471,7 @@ def _insert_photo(store: Store, e: dict, sender: str, now: str) -> int:
     pid = cur.lastrowid
     store.db.executemany("INSERT OR IGNORE INTO photo_tag(photo_id, dim, value, source, state) VALUES (?,?,?,?,?)",
                          [(pid, t["dim"], t["value"], t["source"] if t.get("source") in ("own", "llm") else "llm",
-                           t["state"] if t.get("state") in ("proposed", "confirmed") else "proposed")
+                           t["state"] if confirmed and t.get("state") in ("proposed", "confirmed") else "proposed")
                           for t in e.get("tags") or [] if t.get("dim") in ph.ALL_DIMS and t.get("value")])
     return pid
 
@@ -486,9 +491,12 @@ def _narrow(store: Store, p, rights: dict) -> list[str]:
     return sorted(ch)
 
 
-def receive(store: Store, path, sender: str | None = None, sender_fingerprint: str | None = None) -> dict:
+def receive(store: Store, path, sender: str | None = None, sender_fingerprint: str | None = None,
+            confirmed: bool = True) -> dict:
     """Take in a media package (already decrypted): check every member, file the media into this share's writable copy folder
-    ("<Titel> – von <Absender>"), dedupe by sha256, keep the sender's rights (never widen), mark removals."""
+    ("<Titel> – von <Absender>"), dedupe by sha256, keep the sender's rights (never widen), mark removals.
+    confirmed=False: the sender is not confirmed (Fundus Cloud contact without confirmed_at) – new media get consent
+    'unknown', usage 'internal', status 'new' and only proposed tags, whatever the sender claims."""
     p = Path(os.path.expanduser(str(path)))
     now = _now()
     with zipfile.ZipFile(p) as z:
@@ -511,7 +519,8 @@ def receive(store: Store, path, sender: str | None = None, sender_fingerprint: s
                 if h.hexdigest() != m.group(1):
                     raise ValueError(f"media package damaged: {n} does not match its hash")
         rs = store.db.execute("SELECT * FROM media_received_share WHERE sender = ? AND share_gid = ?", (sender, share["gid"])).fetchone()
-        res = {"sender": sender, "fingerprint": sender_fingerprint, "title": share.get("title"), "new": 0, "existing": 0,
+        res = {"sender": sender, "fingerprint": sender_fingerprint, "confirmed": bool(confirmed), "title": share.get("title"),
+               "new": 0, "existing": 0,
                "updated": 0, "removed": 0, "missing": [], "narrowed": [], "folder": None, "received_id": None}
         if rs and rs["state"] == "left":
             store.db.execute("UPDATE media_received_share SET last_at = ?, packages = packages + 1 WHERE id = ?", (now, rs["id"]))
@@ -558,7 +567,7 @@ def receive(store: Store, path, sender: str | None = None, sender_fingerprint: s
                                     dst.write(chunk)
                             os.chmod(tmp, 0o644)
                             tmp.replace(target)
-                    pid = _insert_photo(store, e, sender, now)
+                    pid = _insert_photo(store, e, sender, now, confirmed=confirmed)
                     want = {fmap[g] for g in e.get("folders") or [] if g in fmap}
                     for g in want:                      # filed like the sender's folder says
                         store.db.execute("INSERT INTO photo_group_item(group_id, photo_id) VALUES (?, ?) ON CONFLICT(group_id, photo_id) "

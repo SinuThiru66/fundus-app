@@ -30,7 +30,7 @@
  * Archiv (fundus/archive.py, Ansicht #archiv): archivierte Folien fehlen in dieser Ansicht, bleiben aber über Suche,
  * Foliensuche und Decks auffindbar. Archivieren: markierte Folien, Grossansicht, Foliensatz/Projekt in den Einstellungen.
  */
-import { el, pageHead, card, emptyNote, dl, segmented, badge, mark, icon, fullscreenToggle, dialogKeys } from '../lib/dom.js';
+import { el, pageHead, card, emptyNote, dl, segmented, badge, mark, icon, fullscreenToggle, dialogKeys, confirmDialog } from '../lib/dom.js';
 import * as fmt from '../lib/fmt.js';
 import { sortedBy } from '../lib/sort.js';
 import { openReviewDialog, showCreated, slidePanel, stageChip, stageWhy, progressRow, REVIEW_STATUS } from './review-ui.js';
@@ -41,6 +41,7 @@ import { favButton } from './fav.js';
 import { openShareDialog } from './cloud-ui.js';
 import { openMenu } from '../lib/menu.js';
 import { vorname, lockInfo, lockLine, lockBadgeText, teamApi } from './team-ui.js';
+import { openSelfReviews, matchScope, describe, continueHref, startSelfReview, closeSelfReview } from './selbstreview-start.js';
 
 const KIND = { chart: 'Chart', slide: 'Folie', section: 'Abschnitt', poster: 'Poster' };
 const KIND_FILTER = [{ value: 'all', label: 'Alle' }, { value: 'chart', label: 'Charts' }, { value: 'slide', label: 'Folien' }, { value: 'section', label: 'Abschnitte' }, { value: 'poster', label: 'Poster' }];
@@ -61,7 +62,7 @@ async function api(path, body, base = '/api/exhibits') {
   const opt = body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : { cache: 'no-store' };
   const r = await fetch(`${base}${path}`, opt);
   let data = null; try { data = await r.json(); } catch { /* kein JSON */ }
-  if (!r.ok) throw new Error(data?.error ?? `HTTP ${r.status}`);
+  if (!r.ok) throw Object.assign(new Error(data?.error ?? `HTTP ${r.status}`), { status: r.status });
   return data;
 }
 function hashParams() { return new URLSearchParams((location.hash.split('?')[1]) ?? ''); }
@@ -249,7 +250,8 @@ export function render(root, ctx) {
   /** Reihenfolgen: geordnete Decks (neueste zuerst), dann Deck-Ordner. slides: [{id, slot}] in Folienfolge. */
   const ordersOf = () => [
     ...arr(st.data?.sequences).filter((q) => !st.set || !q.set_id || String(q.set_id) === String(st.set)).map((q) => ({
-      key: `seq:${q.id}`, label: q.title || q.name, kind: 'seq', source: q.source, updated: q.updated_at,
+      key: `seq:${q.id}`, id: q.id, label: q.title || q.name, kind: 'seq', source: q.source, updated: q.updated_at,
+      shortLabel: q.short_label ?? null, isDefault: !!q.is_default,
       slides: arr(q.slides).map((x) => ({ id: x.id, slot: String(x.position), version: x.version, preview: x.preview, png: x.png, html: x.html })) })),
     ...decksOf().map((x) => ({ key: `deck:${x.deck}`, label: x.deck, kind: 'deck', slides: arr(x.slides) })),
   ];
@@ -286,11 +288,8 @@ export function render(root, ctx) {
     const crumb = el('nav.fh-crumb', { 'aria-label': 'Pfad' },
       el('a', { href: `#folien?p=${encodeURIComponent(st.project)}`, title: proj.title ? `Kennung ${st.project}` : '' }, nameOf(proj)), el('span.fh-sep', '›'), setBtn,
       order ? el('span.fh-sep', '›') : null, order ? el('span.fh-crumb__deck', `Deck ${order.label}`) : null);
-    const review = el('button.btn.btn--small', { type: 'button', 'aria-haspopup': 'menu' }, 'Prüfen ▾');
-    review.addEventListener('click', () => openMenu(review, [
-      geminiOn === false ? null : [`Mit Gemini prüfen${st.sel.size ? ` (${st.sel.size} markiert)` : order ? ' (Deck)' : set ? ' (Foliensatz)' : ''}`, () => startReview('gemini')],
-      [`Personen einladen${st.sel.size ? ` (${st.sel.size} markiert)` : ''}`, () => startReview('people')],
-    ]));
+    const review = el('button.btn.btn--small', { type: 'button', 'aria-haspopup': 'menu', 'data-tour': 'pruefen' }, 'Prüfen ▾');
+    review.addEventListener('click', () => reviewMenu(review));
     const more = el('button.btn.btn--small', { type: 'button', 'aria-haspopup': 'menu', 'aria-label': set ? 'Aktionen für diesen Foliensatz' : 'Aktionen für dieses Projekt' }, '⋯');
     more.addEventListener('click', () => openMenu(more, set ? setActions(set) : projectActions(proj)));
     const nArch = (set ? set.archived : projectOf()?.archived) ?? 0;
@@ -369,6 +368,58 @@ export function render(root, ctx) {
     ];
   }
 
+  /** Menü ⋯ neben „Deck wählen“ (0.3.7): Kurzname (für die iPhone-App, höchstens 24 Zeichen) und Standard-Deck des
+   *  Foliensatzes. POST /api/decks/<id> {short_label | default}; danach die Projektdaten neu laden. */
+  function deckMenuButton(order) {
+    const b = el('button.btn.btn--small.fg-deckmenu', { type: 'button', 'aria-label': 'Aktionen für dieses Deck', 'data-tour': 'deck-menu' }, '⋯');
+    b.addEventListener('click', () => openMenu(b, [
+      [order.shortLabel ? `Kurzname „${order.shortLabel}“ ändern …` : 'Kurzname …', () => deckLabelDialog(order)],
+      [order.isDefault ? 'Standard aufheben' : 'Als Standard-Deck', () => saveDeck(order, { default: !order.isDefault },
+        order.isDefault ? 'Standard aufgehoben.' : 'Als Standard-Deck gesetzt.')],
+    ]));
+    return b;
+  }
+  async function saveDeck(order, body, done) {
+    try {
+      await api(`/${order.id}`, body, '/api/decks');
+      ctx.toast(done);
+      loadProject();
+      return true;
+    } catch (e) {
+      ctx.toast(e.status === 403 ? 'Foliensatz ist archiviert – erst entsperren.' : `Nicht gespeichert: ${e.message}`, 6000);
+      return false;
+    }
+  }
+  function deckLabelDialog(order) {
+    const MAX = 24;
+    const dlg = el('dialog.dialog.fg-deckdlg', { 'aria-label': 'Kurzname des Decks' });
+    const inp = el('input.input', { type: 'text', id: 'fg-deck-label', maxlength: String(MAX), value: order.shortLabel ?? '', placeholder: 'z. B. Handout', autocomplete: 'off' });
+    const count = el('span.small.muted.fg-deckdlg__count', { 'aria-live': 'polite' });
+    const upd = () => { count.textContent = `${inp.value.length} / ${MAX}`; };
+    upd();
+    inp.addEventListener('input', upd);
+    const save = el('button.btn.btn--primary', { type: 'submit' }, 'Speichern');
+    const cancel = el('button.btn', { type: 'button' }, 'Abbrechen');
+    const form = el('form.dialog__body', el('h3', 'Kurzname'),
+      el('p.small.muted', `Kurzer Name für „${order.label}“ in der iPhone-App. Leer lassen: die App leitet einen ab.`),
+      el('label.cl-field', { for: 'fg-deck-label' }, el('span.label', 'Kurzname'), inp), count,
+      el('div.row.dialog__actions', cancel, save));
+    const close = () => { if (dlg.open) dlg.close(); dlg.remove(); };
+    cancel.addEventListener('click', close);
+    dlg.addEventListener('cancel', (e) => { e.preventDefault(); close(); });
+    dlg.addEventListener('click', (e) => { if (e.target === dlg) close(); });
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      save.disabled = true;
+      const text = inp.value.trim();
+      if (await saveDeck(order, { short_label: text || null }, text ? 'Kurzname gespeichert.' : 'Kurzname entfernt.')) close();
+      else save.disabled = false;
+    });
+    dlg.append(form);
+    document.body.append(dlg);
+    if (typeof dlg.showModal === 'function') dlg.showModal(); else dlg.setAttribute('open', '');
+    inp.focus();
+  }
   /** Eine Werkzeugzeile: Reihenfolge (Deck | Alle Folien), Filter, Art, Prüfstand, Favoriten, Raster | Tabelle, Dichte. */
   function drawTools() {
     setHash({ p: st.project, set: st.set, deck: st.deck, fav: st.fav ? '1' : '' });
@@ -384,10 +435,11 @@ export function render(root, ctx) {
       items.push(mode.el);
       if (order) {
         const sel = el('select.input.fg-select', { 'aria-label': 'Deck wählen' }, os.map((o) => el('option', { value: o.key },
-          `${o.label} (${fmt.int(o.slides.length)})${o.source === 'pdf' ? ' · aus PDF' : ''}${o.kind === 'deck' ? ' · Ordner' : ''}`)));
+          `${o.label} (${fmt.int(o.slides.length)})${o.source === 'pdf' ? ' · aus PDF' : ''}${o.kind === 'deck' ? ' · Ordner' : ''}${o.isDefault ? ' · Standard' : ''}`)));
         sel.value = order.key;
         sel.addEventListener('change', () => { st.deck = sel.value; drawHead(); drawTools(); drawGrid(); });
         items.push(sel);
+        if (order.kind === 'seq') items.push(deckMenuButton(order));
       }
     }
     const q = el('input.input.fg-search', { type: 'search', placeholder: 'Filtern (/)', 'aria-label': 'Folien filtern', value: st.q });
@@ -480,6 +532,54 @@ export function render(root, ctx) {
   }
   async function trashSlides(ids, label) {
     if (await trashAsk(ctx, { target: 'slide', refs: ids.map(String), label })) await afterChange(ids);
+  }
+
+  /* ------------------------------------------------------------ Selbst-Review (0.3.6) */
+  /** Umfang eines Selbst-Reviews: markierte Folien › Deck › Foliensatz › die Folien dieser Ansicht. here=true: ohne Markierung. */
+  function selfScope(here = false) {
+    const order = orderNow();
+    const seq = order && order.kind === 'seq' ? order.key.slice(4) : null;
+    const set = setOf();
+    const shown = visible().map((x) => x.id);
+    const selection = here ? [] : [...shown.filter((id) => st.sel.has(id)), ...[...st.sel].filter((id) => !shown.includes(id))];
+    if (selection.length) return { slides: selection, label: selection.length === 1 ? '1 markierte Folie' : `${fmt.int(selection.length)} markierte Folien` };
+    if (seq) return { deck: seq, label: `Deck „${order.label}“ · ${fmt.int(order.slides.length)} Folien` };
+    if (set) return { set: set.id, label: `Foliensatz „${setName(set)}“ · ${fmt.int(set.exhibits ?? arr(st.data?.exhibits).length)} Folien` };
+    return { slides: shown, label: `${fmt.int(shown.length)} Folien dieser Ansicht` };
+  }
+  async function startSelf(sc, at = null) {
+    if (!arr(sc.slides).length && !sc.deck && !sc.set) { ctx.toast('Keine Folien für ein Selbst-Review.', 4000); return; }
+    try { await startSelfReview({ project: st.project, slides: sc.slides ?? null, deck: sc.deck ?? null, set: sc.set ?? null, at }); }
+    catch (e) { ctx.toast(`Selbst-Review nicht gestartet: ${e.message}`, 6000); }
+  }
+  async function restartSelf(open, sc) {
+    const d = describe(open);
+    if (!await confirmDialog({ title: 'Neues Selbst-Review beginnen?', text: `Das offene Selbst-Review (${d.at}) wird abgeschlossen; seine Notizen bleiben im Eingang und bei den Sessions.`, confirmLabel: 'Neu beginnen' })) return;
+    try { await closeSelfReview(open.id); } catch (e) { ctx.toast(`Nicht abgeschlossen: ${e.message}`, 6000); return; }
+    startSelf(sc);
+  }
+  /** Taste D und „Selbst-Review ab hier“: das offene des Umfangs fortsetzen oder ein neues beginnen – an dieser Folie. */
+  function selfHere(x) { startSelf(selfScope(true), x?.id ?? null); }
+  /** „Prüfen ▾“: Gruppe Selbst-Review (fortsetzen als Hauptpunkt, sonst starten mit Umfang im Klartext), dann unabhängig prüfen. */
+  async function reviewMenu(anchor) {
+    const sc = selfScope();
+    const order = orderNow();
+    const set = setOf();
+    let open = [];
+    try { open = await openSelfReviews(st.project); } catch { /* ohne Liste: nur starten */ }
+    const match = sc.slides ? null : matchScope(open, sc);
+    const items = [{ head: 'Selbst-Review' }];
+    if (match) {
+      const d = describe(match);
+      items.push([`Selbst-Review fortsetzen – ${d.at}`, () => { location.hash = continueHref(match); }, false, { primary: true, sub: d.sub, kbd: 'D' }]);
+      items.push(['Neues Selbst-Review beginnen …', () => restartSelf(match, sc), false, { small: true }]);
+    } else {
+      items.push(['Selbst-Review starten', () => startSelf(sc), false, { primary: true, sub: sc.label, kbd: 'D' }]);
+    }
+    items.push({ head: 'Unabhängig prüfen' },
+      geminiOn === false ? null : [`Mit Gemini prüfen${st.sel.size ? ` (${st.sel.size} markiert)` : order ? ' (Deck)' : set ? ' (Foliensatz)' : ''}`, () => startReview('gemini')],
+      [`Personen einladen${st.sel.size ? ` (${st.sel.size} markiert)` : ''}`, () => startReview('people')]);
+    openMenu(anchor, items);
   }
 
   async function startReview(mode) {
@@ -791,16 +891,21 @@ export function render(root, ctx) {
     ]));
     const more = el('button.btn.btn--small', { type: 'button', 'aria-label': 'Aktionen für diese Folie' }, '⋯');
     more.addEventListener('click', () => openMenu(more, slideActions(x, set)));
+    const selfBtn = el('button.btn.btn--small.btn--primary', { type: 'button', title: 'Selbst-Review an dieser Folie – setzt das offene fort oder beginnt ein neues (D)' },
+      'Selbst-Review ab hier ', el('kbd.ib-kbd', 'D'));
+    selfBtn.addEventListener('click', () => selfHere(x));
     const closeB = el('button.btn.btn--ghost.btn--small', { type: 'button', 'aria-label': 'Inspector schliessen (Esc)' }, '✕');
     closeB.addEventListener('click', () => { closeInspector(); drawGrid(); });
     const img = el('img.fg-insp__img', { src: x.preview ?? '', alt: x.title ?? '' });
     img.addEventListener('click', () => openLightbox(list, i, { full: true }));
     const versions = el('div.fg-insp__versions', el('span.small.muted', 'Versionen werden geladen …'));
+    const notesBox = el('div.fg-insp__notes', { 'data-tour': 'insp-notes' });
     insp.replaceChildren(
       el('div.fg-insp__bar', el('span.small.muted', `${i + 1} von ${list.length} · #${x.id}`), el('span.fg-tools__grow'), big, review, more, closeB),
         el('div.fg-insp__body',
         img,
         el('h3.fg-insp__title', x.title || x.slug),
+        el('div.fg-insp__acts', selfBtn),
         lockLineEl(x, 'fg-insp__lock'),
         stx?.stage ? el('div.fg-insp__stage', stageChip(stx, { long: true }), el('p.small.muted', stageWhy(stx))) : null,
         versions,
@@ -808,9 +913,11 @@ export function render(root, ctx) {
         dl([['Kennung', refWithCopy(ctx, `${x.slug}`, `${st.project}/${set?.slug ?? 'main'}/${x.slug}`)], ['Foliensatz', set ? setName(set) : null],
           ['Art', KIND[x.kind] ?? x.kind], ['Stand', x.updated_at ? fmt.dateTime(x.updated_at.replace(' ', 'T')) : null],
           ['Sichtbarkeit', VIS[x.visibility] ?? x.visibility], x.locked ? ['Sperre', `gesperrt seit ${lockWhen(x.locked)}`] : null].filter(Boolean)),
-        el('p.small.muted.fg-insp__keys', 'Klick aufs Bild oder F: Vollbild · J/K oder ↑↓ nächste · X markieren · Leertaste gross · C Versionen vergleichen · Esc schliessen')));
+        notesBox,
+        el('p.small.muted.fg-insp__keys', 'Klick aufs Bild oder F: Vollbild · J/K oder ↑↓ nächste · X markieren · Leertaste gross · C Versionen vergleichen · D Selbst-Review · Esc schliessen')));
     api(`/${x.id}`).then((d) => {
       if (my !== inspSeq) return;
+      if (d && Object.prototype.hasOwnProperty.call(d, 'speaker_notes')) notesBox.replaceChildren(...notesEditor(x.id, d.speaker_notes));
       const vs = arr(d.versions);
       const decks = [...new Set(arr(d.decks).map((k) => k.deck))];
       const verified = stx?.verified_version ?? null;
@@ -838,6 +945,31 @@ export function render(root, ctx) {
       draw();
       versions.replaceChildren(area);
     }).catch(() => { if (my === inspSeq) versions.replaceChildren(el('span.small.muted', 'Versionen nicht ladbar.')); });
+  }
+  /** Sprechernotiz im Inspector (0.3.7): speichert beim Verlassen des Felds, nur wenn geändert (POST /api/exhibit-notes). */
+  function notesEditor(id, notes) {
+    const MAX = 4000;
+    let saved = notes ?? '';
+    const ta = el('textarea.input.fg-insp__notes-ta', { id: `fg-notes-${id}`, rows: '5', maxlength: String(MAX), placeholder: 'Was du zu dieser Folie sagen willst – erscheint in der iPhone-App.' });
+    ta.value = saved;
+    const count = el('span.small.muted');
+    const msg = el('span.small', { 'aria-live': 'polite' });
+    const upd = () => { count.textContent = `${fmt.int(ta.value.length)} / ${fmt.int(MAX)}`; };
+    upd();
+    ta.addEventListener('input', () => { upd(); msg.textContent = ''; msg.className = 'small'; });
+    ta.addEventListener('blur', async () => {
+      const text = ta.value;
+      if (text === saved) return;
+      msg.textContent = 'Speichere …'; msg.className = 'small muted';
+      try {
+        const r = await api('', { id: Number(id), speaker_notes: text.trim() ? text : null }, '/api/exhibit-notes');
+        if (r?.speaker_notes == null) ta.value = '';   // blank text clears the note
+        saved = ta.value;
+        upd();
+        msg.textContent = 'Gespeichert'; msg.className = 'small muted';
+      } catch (e) { msg.textContent = `Nicht gespeichert: ${e.message}`; msg.className = 'small rv-err'; }
+    });
+    return [el('div.fg-insp__notes-head', el('label.label', { for: ta.id }, 'Sprechernotiz'), el('span.fg-tools__grow'), msg, count), ta];
   }
   /** Menü ⋯ einer Folie: Aktionen der Ebene Folie, Gefährliches zuletzt. */
   function slideActions(x, set) {
@@ -894,6 +1026,7 @@ export function render(root, ctx) {
     else if (k === 's' && st.sel.size) favSelection();
     else if (k === 'm' && st.sel.size) moveSlides([...st.sel], `${fmt.int(st.sel.size)} Folien`);
     else if (k === 'c' && insp.compare) insp.compare();
+    else if (k === 'd' && list.length) { e.preventDefault(); selfHere(list[cur >= 0 ? cur : 0]); }
     else if (k === '/') { e.preventDefault(); tools.querySelector('.fg-search')?.focus(); }
   };
   document.addEventListener('keydown', onKey);
@@ -944,7 +1077,9 @@ export function render(root, ctx) {
     const num = el('span.fg-lb__num', { 'aria-hidden': 'true' });    // eindeutige Folien-ID, auch im Vollbild (Foliendurchsprache)
     const frame = el('div.fg-lb__frame', img, shapesSvg, shapesBox, num);
     fs.corner(frame, img);
-    dlg.append(el('div.fg-lb', el('div.fg-lb__bar', prev, pos, next, el('span.fg-tools__grow'), fs, close),
+    const selfB = el('button.btn.btn--small', { type: 'button', title: 'Selbst-Review an dieser Folie (D)' }, 'Selbst-Review');
+    selfB.addEventListener('click', () => { const x = list[i]; dlg.close(); selfHere(x); });
+    dlg.append(el('div.fg-lb', el('div.fg-lb__bar', prev, pos, next, el('span.fg-tools__grow'), selfB, fs, close),
       el('div.fg-lb__main', el('div.fg-lb__stage', frame), side)));
     let seq = 0;
     let changed = false;
@@ -1023,6 +1158,7 @@ export function render(root, ctx) {
       if (e.target.closest?.('.seg, input, textarea, select, [contenteditable]') || e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.key === 'ArrowLeft') { e.preventDefault(); go(-1); }
       if (e.key === 'ArrowRight') { e.preventDefault(); go(1); }
+      if (e.key.toLowerCase() === 'd') { e.preventDefault(); selfB.click(); }
     });
     // Wischen auf der ganzen Bühne (iPad, Handy; im Vollbild auch auf dem Rand neben der Folie): nach links = nächste
     let touch = null;

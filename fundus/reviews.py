@@ -187,11 +187,22 @@ def _slides_for(store: Store, project: str, slides=None, set_ref=None, deck=None
 
 def create(store: Store, project: str, slides=None, set_ref=None, deck=None, title: str | None = None, people=(),
            gemini: bool = False, focus=None, expires_days: int | None = EXPIRES_DAYS, model: str | None = None,
-           actor: str = "cli") -> dict:
+           actor: str = "cli", mode: str = "external") -> dict:
     """Freeze slides for review. people: names ('Keller, Anna') or reviewer ids – one link each (works once the review is
-    published to the review app); gemini: queue a check by Gemini (no links, nothing public). At least one of both."""
+    published to the review app); gemini: queue a check by Gemini (no links, nothing public). At least one of both.
+    mode: 'external' (the usual review) or 'self' (Falk's own review – no links, no Gemini, no expiry)."""
+    if mode not in ("external", "self"):
+        raise ValueError("mode muss 'external' oder 'self' sein")
     people = [p for p in (people or []) if str(p).strip()]
-    if not people and not gemini:
+    if mode == "self":
+        if people:
+            raise ValueError("ein Selbst-Review ist Falks eigene Prüfung – keine Personen, keine Links")
+        if gemini:
+            raise ValueError("ein Selbst-Review ist Falks eigene Prüfung – kein Gemini-Check")
+        gemini = False
+        model = None
+        focus = []
+    elif not people and not gemini:
         raise ValueError("choose who checks: people (names) and/or gemini=true")
     from fundus import gemini as gm
     model = gm.check_model(model) if gemini else None
@@ -204,7 +215,9 @@ def create(store: Store, project: str, slides=None, set_ref=None, deck=None, tit
     if not ids:
         raise ValueError("no slides to review")
     if not title:
-        if scope == "selection":
+        if mode == "self":
+            title = f"Selbst-Review · {datetime.now().strftime('%d.%m.%Y')}"
+        elif scope == "selection":
             st_title = store.db.execute("SELECT title FROM exhibit_set WHERE id = ?", (set_id,)).fetchone() if set_id else None
             title = (f"{len(ids)} Folie" if len(ids) == 1 else f"{len(ids)} Folien") + (f" aus {st_title[0]}" if st_title else "")
         elif seq_id:
@@ -214,16 +227,18 @@ def create(store: Store, project: str, slides=None, set_ref=None, deck=None, tit
             title = store.db.execute("SELECT title FROM exhibit_set WHERE id = ?", (set_id,)).fetchone()[0]
         else:
             title = f"{len(ids)} Folien"
-        title = f"{title} · {datetime.now().strftime('%d.%m.%Y')}"
+        if mode != "self":
+            title = f"{title} · {datetime.now().strftime('%d.%m.%Y')}"
     title = " ".join(_clean(title, 160).split())
-    expires = ((datetime.now(timezone.utc) + timedelta(days=int(expires_days))).strftime("%Y-%m-%d %H:%M:%S")
-               if people and expires_days else None)
+    expires = (None if mode == "self" else
+               ((datetime.now(timezone.utc) + timedelta(days=int(expires_days))).strftime("%Y-%m-%d %H:%M:%S")
+                if people and expires_days else None))
     with store.batch(actor):
         cur = store.db.execute(
             "INSERT INTO review(project, title, scope, set_id, sequence_id, status, gemini_state, gemini_model, focus, expires_at, "
-            "created_by) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-            (project, title, scope, set_id, seq_id, "draft" if people else "open", "queued" if gemini else None, model,
-             json.dumps(focus) if focus else None, expires, actor))
+            "created_by, mode) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (project, title, scope, set_id, seq_id, "open" if mode == "self" else ("draft" if people else "open"),
+             "queued" if gemini else None, model, json.dumps(focus) if focus else None, expires, actor, mode))
         rid = cur.lastrowid
         for pos, eid in enumerate(ids, 1):
             v = store.db.execute("SELECT current_version FROM exhibit WHERE id = ?", (eid,)).fetchone()[0]
@@ -232,7 +247,7 @@ def create(store: Store, project: str, slides=None, set_ref=None, deck=None, tit
         for p in people:
             _grant(store, rid, reviewer(store, p))
         store.log("review", rid, "create", {"project": project, "scope": scope, "slides": len(ids), "people": len(people),
-                                            "gemini": bool(gemini)})
+                                            "gemini": bool(gemini), "mode": mode})
     return get(store, rid)
 
 
@@ -264,11 +279,30 @@ def _counts(store: Store, where: str, args) -> dict:
             "done": sum(get(s) + get(s, "suggestion") for s in ("incorporated", "answered", "rejected")), "total": sum(c.values())}
 
 
+def scope_label(store: Store, row) -> str:
+    """Plain-language scope of a review for the portal: the set or deck title, or 'N markierte Folien'."""
+    if row["sequence_id"]:
+        r = store.db.execute("SELECT coalesce(title, name) FROM exhibit_sequence WHERE id = ?", (row["sequence_id"],)).fetchone()
+        if r and r[0]:
+            return r[0]
+    if row["scope"] == "set" and row["set_id"]:
+        r = store.db.execute("SELECT coalesce(title, slug) FROM exhibit_set WHERE id = ?", (row["set_id"],)).fetchone()
+        if r and r[0]:
+            return r[0]
+    n = store.db.execute("SELECT count(*) FROM review_slide WHERE review_id = ?", (row["id"],)).fetchone()[0]
+    return "1 markierte Folie" if n == 1 else f"{n} markierte Folien"
+
+
 def _brief(store: Store, row) -> dict:
     people = store.db.execute("SELECT count(*) FROM review_access WHERE review_id = ? AND revoked_at IS NULL", (row["id"],)).fetchone()[0]
     n = store.db.execute("SELECT count(*) FROM review_slide WHERE review_id = ?", (row["id"],)).fetchone()[0]
-    return {"id": row["id"], "project": row["project"], "title": row["title"], "scope": row["scope"], "set_id": row["set_id"],
-            "sequence_id": row["sequence_id"], "round": row["round"], "status": row["status"],
+    extra = {}
+    if row["mode"] == "self":
+        from fundus import self_review as sr
+        extra["self"] = sr.state(store, row["id"])
+    return {**extra, "scope_label": scope_label(store, row),
+            "id": row["id"], "project": row["project"], "title": row["title"], "scope": row["scope"], "set_id": row["set_id"],
+            "sequence_id": row["sequence_id"], "round": row["round"], "status": row["status"], "mode": row["mode"],
             "gemini": row["gemini_state"], "gemini_model": row["gemini_model"],
             "gemini_progress": _progress(row["gemini_report"]), "focus": json.loads(row["focus"]) if row["focus"] else [], "slides": n,
             "people": people, "expires_at": row["expires_at"], "created_at": row["created_at"],
@@ -300,14 +334,20 @@ def get(store: Store, ref) -> dict:
     slides = []
     for s in store.db.execute(
             "SELECT rs.position, rs.version, e.id, e.slug, e.title, e.kind, e.current_version, e.visibility, e.project, "
-            "v.png_sha FROM review_slide rs JOIN exhibit e ON e.id = rs.exhibit_id "
-            "LEFT JOIN exhibit_version v ON v.exhibit_id = e.id AND v.n = rs.version WHERE rs.review_id = ? ORDER BY rs.position",
+            "v.png_sha, cv.png_sha AS cur_sha FROM review_slide rs JOIN exhibit e ON e.id = rs.exhibit_id "
+            "LEFT JOIN exhibit_version v ON v.exhibit_id = e.id AND v.n = rs.version "
+            "LEFT JOIN exhibit_version cv ON cv.exhibit_id = e.id AND cv.n = e.current_version "
+            "WHERE rs.review_id = ? ORDER BY rs.position",
             (row["id"],)):
         internal = s["visibility"] == "internal"
         slides.append({"position": s["position"], "id": s["id"], "slug": s["slug"], "title": s["title"], "kind": s["kind"],
                        "version": s["version"], "current": s["current_version"],
                        "preview": ex.url(s["png_sha"], "preview.png", s["project"], internal),
                        "png": ex.url(s["png_sha"], "png", s["project"], internal),
+                       # the newest version (a self-review always shows it; external reviews keep the frozen one)
+                       "current_preview": ex.url(s["cur_sha"] or s["png_sha"], "preview.png", s["project"], internal),
+                       "current_png": ex.url(s["cur_sha"] or s["png_sha"], "png", s["project"], internal),
+                       "trashed": s["project"] == "_trash",
                        "feedback": _counts(store, "review_id = ? AND exhibit_id = ?", (row["id"], s["id"]))})
     out["slides_list"] = slides
     out["reviewers"] = [
@@ -317,6 +357,9 @@ def get(store: Store, ref) -> dict:
                                   "JOIN reviewer r ON r.id = a.reviewer_id WHERE a.review_id = ? ORDER BY lower(r.last_name)",
                                   (row["id"],))]
     out["published"] = row["published_at"] is not None
+    if row["mode"] == "self":
+        from fundus import self_review as sr
+        out["self"] = sr.state(store, row["id"])
     prog = progress(store, row["id"])
     out["progress"], out["progress_slides"] = prog["people"], prog["slides"]
     for s in out["slides_list"]:
@@ -440,16 +483,28 @@ def record_check(store: Store, kind: str, tid, reviewer_row, verdict: str, note:
 def add(store: Store, exhibit, text: str, source: str = "owner", reviewer_ref=None, review_id: int | None = None,
         kind: str = "comment", version: int | None = None, target: tuple[str, str] | None = None, verdict: str | None = None,
         severity: str | None = None, note: str | None = None, shape=None, evidence: str | None = None,
-        external_id: str | None = None, actor: str = "cli", aspect: str = "usage", weight: str | None = None) -> dict:
+        external_id: str | None = None, actor: str = "cli", aspect: str = "usage", weight: str | None = None,
+        scope: str = "slide") -> dict:
     """One feedback point on a slide. A check (kind 'check', target + verdict) is also recorded as an independent check
     when it comes from a person or an AI; an 'ok' check is only recorded, it opens no point. external_id makes repeated
-    syncs idempotent."""
+    syncs idempotent. scope='set': a note on the whole slide set – no slide (exhibit_id NULL), review_id required."""
+    if scope not in ("slide", "set"):
+        raise ValueError("scope must be 'slide' or 'set'")
     if source not in ("person", "ai", "owner"):
         raise ValueError("source must be person, ai or owner")
     if severity is not None and severity not in SEVERITIES:
         raise ValueError(f"severity must be one of {', '.join(SEVERITIES)}")
     if weight is not None and weight not in WEIGHTS:
         raise ValueError(f"weight must be one of {', '.join(WEIGHTS)}")
+    if scope == "set":
+        if kind != "comment":
+            raise ValueError("set notes are comments (kind must be 'comment')")
+        if exhibit not in (None, ""):
+            raise ValueError("a set note has no slide – give text and review, not exhibit")
+        if not review_id:
+            raise ValueError("a set note needs review")
+        if target is not None:
+            raise ValueError("a set note has no check target")
     text = _clean(text)
     if kind == "check":
         if not target or verdict not in VERDICTS:
@@ -461,7 +516,7 @@ def add(store: Store, exhibit, text: str, source: str = "owner", reviewer_ref=No
         had = store.db.execute("SELECT id FROM feedback WHERE external_id = ?", (external_id,)).fetchone()
         if had:
             return {"id": had[0], "ref": f"F-{had[0]}", "duplicate": True}
-    row = ex._resolve(store, exhibit, include_internal=True)
+    row = ex._resolve(store, exhibit, include_internal=True) if scope == "slide" else None
     rrow = None
     if source == "ai":
         rrow = reviewer(store, reviewer_ref, kind="ai") if reviewer_ref else ai_reviewer(store)
@@ -469,26 +524,77 @@ def add(store: Store, exhibit, text: str, source: str = "owner", reviewer_ref=No
         if reviewer_ref is None:
             raise ValueError("feedback from a person needs the reviewer")
         rrow = reviewer(store, reviewer_ref, create=False)
-    v = int(version or row["current_version"] or 1)
+    v = 0 if scope == "set" else int(version or (row["current_version"] or 1))
     with store.batch(actor):
         fid_ = None
         if not (kind == "check" and verdict == "ok"):
             cur = store.db.execute(
-                "INSERT INTO feedback(review_id, exhibit_id, version, source, reviewer_id, kind, target_kind, target_id, verdict, "
-                "severity, weight, text, note, shape, external_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (review_id, row["id"], v, source, rrow["id"] if rrow else None, kind, target[0] if target else None,
-                 target[1] if target else None, verdict, severity, weight, text or _check_text(store, target, verdict), _clean(note) or None,
+                "INSERT INTO feedback(review_id, exhibit_id, version, scope, source, reviewer_id, kind, target_kind, target_id, "
+                "verdict, severity, weight, text, note, shape, external_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (review_id, row["id"] if row else None, v, scope, source, rrow["id"] if rrow else None, kind,
+                 target[0] if target else None, target[1] if target else None, verdict, severity, weight,
+                 text or _check_text(store, target, verdict), _clean(note) or None,
                  json.dumps(shape) if shape is not None else None, external_id))
             fid_ = cur.lastrowid
-            store.log("exhibit", row["id"], "feedback", {"feedback": fid_, "source": source})
+            if row:
+                store.log("exhibit", row["id"], "feedback", {"feedback": fid_, "source": source})
+            else:
+                store.log("review", review_id, "feedback", {"feedback": fid_, "source": source, "scope": "set"})
         stage = None
-        if kind == "check" and rrow is not None:
+        if kind == "check" and rrow is not None and row is not None:
             stage = record_check(store, target[0], target[1], rrow, verdict, note=_clean(note) or None, evidence=evidence,
                                  review_id=review_id, feedback_id=fid_, exhibit_id=row["id"], aspect=aspect)
-    out = {"id": fid_, "ref": f"F-{fid_}" if fid_ else None, "exhibit": row["id"], "version": v}
+    if scope == "set" and row is None:
+        out = {"id": fid_, "ref": f"F-{fid_}" if fid_ else None, "exhibit": None, "version": 0, "scope": "set"}
+    else:
+        out = {"id": fid_, "ref": f"F-{fid_}" if fid_ else None, "exhibit": row["id"], "version": v, "scope": scope}
     if stage:
         out["verification"] = stage
     return out
+
+
+def edit_own(store: Store, ref, text: str, shape=None, weight: str | None = None, actor: str = "portal") -> dict:
+    """Edit Falk's own open feedback point (text, optionally shape and weight): only source='owner' and status='open'.
+    A shape that is not given stays; pass a shape to replace it."""
+    fid_ = fid(ref)
+    row = store.db.execute("SELECT * FROM feedback WHERE id = ?", (fid_,)).fetchone()
+    if row is None:
+        raise LookupError(f"feedback F-{fid_} not found")
+    if row["source"] != "owner" or row["status"] != "open":
+        raise ValueError("Nur eigene, offene Punkte lassen sich ändern.")
+    text = _clean(text)
+    if not text:
+        raise ValueError("feedback needs a text")
+    if weight is not None and weight not in WEIGHTS:
+        raise ValueError(f"weight must be one of {', '.join(WEIGHTS)}")
+    with store.batch(actor):
+        new_shape = json.dumps(shape) if shape is not None else row["shape"]
+        store.db.execute("UPDATE feedback SET text = ?, shape = ?, weight = ? WHERE id = ?",
+                         (text, new_shape, weight if weight is not None else row["weight"], fid_))
+        if row["exhibit_id"]:
+            store.log("exhibit", row["exhibit_id"], "feedback_edit", {"feedback": fid_})
+        else:
+            store.log("review", row["review_id"], "feedback_edit", {"feedback": fid_, "scope": "set"})
+    return _fb_dict(store, store.db.execute("SELECT * FROM feedback WHERE id = ?", (fid_,)).fetchone(), _names(store))
+
+
+def withdraw_own(store: Store, ref, actor: str = "portal") -> dict:
+    """Withdraw Falk's own open feedback point (status 'withdrawn'): only source='owner' and status='open'."""
+    fid_ = fid(ref)
+    row = store.db.execute("SELECT * FROM feedback WHERE id = ?", (fid_,)).fetchone()
+    if row is None:
+        raise LookupError(f"feedback F-{fid_} not found")
+    if row["source"] != "owner" or row["status"] != "open":
+        raise ValueError("Nur eigene, offene Punkte lassen sich ändern.")
+    now = _now()
+    with store.batch(actor):
+        store.db.execute("UPDATE feedback SET status = 'withdrawn', claimed_by = NULL, claimed_at = NULL, "
+                         "resolved_by = ?, resolved_at = ? WHERE id = ?", ("Falk (Selbst-Review)", now, fid_))
+        if row["exhibit_id"]:
+            store.log("exhibit", row["exhibit_id"], "feedback_withdraw", {"feedback": fid_})
+        else:
+            store.log("review", row["review_id"], "feedback_withdraw", {"feedback": fid_, "scope": "set"})
+    return _fb_dict(store, store.db.execute("SELECT * FROM feedback WHERE id = ?", (fid_,)).fetchone(), _names(store))
 
 
 def _check_text(store: Store, target, verdict) -> str:
@@ -512,6 +618,9 @@ def _target_info(store: Store, kind: str | None, tid: str | None) -> dict | None
     if not kind:
         return None
     from fundus import query as q
+    if kind == "trash":
+        r = store.db.execute("SELECT id, label, project FROM trash WHERE id = ?", (int(tid),)).fetchone()
+        return {"kind": "trash", "id": int(tid), **({"label": r["label"], "project": r["project"]} if r else {})}
     if kind == "document":
         r = store.db.execute("SELECT d.*, p.name AS publisher FROM document d "
                              "LEFT JOIN publisher p ON p.id = d.publisher_id WHERE d.id = ?", (int(tid),)).fetchone()
@@ -535,6 +644,25 @@ def _fb_dict(store: Store, r, names: dict) -> dict:
          "kind": r["kind"], "severity": r["severity"], "weight": r["weight"] or "error", "verdict": r["verdict"], "text": r["text"], "note": r["note"],
          "status": r["status"], "created_at": r["created_at"]}
     d["age_days"] = age_days(r["created_at"])
+    d["scope"] = r["scope"] if "scope" in r.keys() else "slide"
+    if r["review_id"]:
+        mode = store.db.execute("SELECT mode FROM review WHERE id = ?", (r["review_id"],)).fetchone()
+        d["review_mode"] = mode["mode"] if mode else None
+        if d["scope"] == "slide" and r["exhibit_id"] is not None:
+            pos = store.db.execute("SELECT position FROM review_slide WHERE review_id = ? AND exhibit_id = ?",
+                                   (r["review_id"], r["exhibit_id"])).fetchone()
+            if pos:
+                d["position"] = pos["position"]      # the slide's place in that review (portal: „Folie 7“)
+                v = store.db.execute("SELECT verdict FROM review_self_progress WHERE review_id = ? AND position = ?",
+                                     (r["review_id"], pos["position"])).fetchone()
+                if v:
+                    d["slide_verdict"] = v["verdict"]
+    if r["shape"]:
+        from fundus import overlay as ov
+        p = ov.render(store, r["id"])
+        if p is not None:
+            d["overlay_path"] = str(p)
+            d["overlay_png"] = f"{ex.PUBLIC_URL}/api/feedback/{r['id']}/overlay.png"
     if r["status"] in OPEN + ("decision",) and d["age_days"] is not None and d["age_days"] > STALE_DAYS:
         d["stale"] = True
     if r["target_kind"]:
@@ -573,6 +701,14 @@ def _stale(claimed_at: str | None) -> bool:
     return datetime.now(timezone.utc) - t > timedelta(hours=CLAIM_HOURS)
 
 
+def _status_states(status):
+    states = {"open": OPEN, "decision": ("decision",), "done": ("incorporated", "answered", "rejected"),
+              "all": ("open", "in_progress") + OUTCOMES}
+    if status not in states:
+        raise ValueError(f"status must be one of {', '.join(states)}")
+    return states[status]
+
+
 def _rows(store: Store, project=None, set_ref=None, review=None, exhibit=None, status="open", limit: int = 300):
     f, a = ["1=1"], []
     if exhibit not in (None, ""):
@@ -583,13 +719,33 @@ def _rows(store: Store, project=None, set_ref=None, review=None, exhibit=None, s
         f.append("e.project = ?"); a.append(ex._slug(project))
     if set_ref not in (None, ""):
         f.append("e.set_id = ?"); a.append(ex.resolve_set(store, set_ref, ex._slug(project) if project else None)["id"])
-    states = {"open": OPEN, "decision": ("decision",), "done": ("incorporated", "answered", "rejected"),
-              "all": ("open", "in_progress") + OUTCOMES}
-    if status not in states:
-        raise ValueError(f"status must be one of {', '.join(states)}")
-    f.append(f"f.status IN ({','.join('?' * len(states[status]))})"); a += list(states[status])
+    states = _status_states(status)
+    f.append(f"f.status IN ({','.join('?' * len(states))})"); a += list(states)
     return store.db.execute(f"SELECT f.* FROM feedback f JOIN exhibit e ON e.id = f.exhibit_id WHERE {' AND '.join(f)} "
                             "ORDER BY f.exhibit_id, f.id LIMIT ?", a + [int(limit)]).fetchall()
+
+
+def _set_rows(store: Store, project=None, set_ref=None, review=None, status="open", limit: int = 300, source=None):
+    """Set notes (scope 'set', exhibit_id NULL): same filters as _rows, matched via the review's project/set."""
+    if review not in (None, ""):
+        review_ids = [int(review)]
+    else:
+        f, a = [], []
+        if project:
+            f.append("project = ?"); a.append(ex._slug(project))
+        if set_ref not in (None, ""):
+            f.append("set_id = ?"); a.append(ex.resolve_set(store, set_ref, ex._slug(project) if project else None)["id"])
+        q = "SELECT id FROM review" + (f" WHERE {' AND '.join(f)}" if f else "")
+        review_ids = [r[0] for r in store.db.execute(q, a)]
+        if not review_ids:
+            return []
+    f, a = ["scope = 'set'", f"review_id IN ({','.join('?' * len(review_ids))})"], list(review_ids)
+    if source is not None:
+        f.append("source = ?"); a.append(source)
+    states = _status_states(status)
+    f.append(f"status IN ({','.join('?' * len(states))})"); a += list(states)
+    return store.db.execute(f"SELECT * FROM feedback WHERE {' AND '.join(f)} ORDER BY id LIMIT ?",
+                            a + [int(limit)]).fetchall()
 
 
 def _slide_head(store: Store, eid: int, position: int | None = None) -> dict:
@@ -608,27 +764,46 @@ def _slide_head(store: Store, eid: int, position: int | None = None) -> dict:
 
 
 def inbox(store: Store, project=None, set_ref=None, review=None, exhibit=None, status: str = "open",
-          claim: bool = False, by: str | None = None, limit: int = 300) -> dict:
+          claim: bool = False, by: str | None = None, limit: int = 300, source: str | None = None) -> dict:
     """Feedback grouped per slide for a session to work through: slide (ref, current version, PNG/HTML urls, PNG and script
     path on the Spark), its points sorted by weight, conflicts between checks of the same target marked, equal checks of
     several reviewers bundled ('votes'). claim=True marks the returned open points in progress for `by` (others see that;
-    the claim expires after CLAIM_HOURS)."""
+    the claim expires after CLAIM_HOURS). source: 'owner' | 'person' | 'ai' (default: all). Set notes (scope 'set')
+    come back in 'set_notes'. A slide of a self-review with verdict 'fix' and no note gets a pseudo-point
+    'needs_owner_input'."""
     rows = _rows(store, project, set_ref, review, exhibit, status, limit)
+    if source:
+        rows = [r for r in rows if r["source"] == source]
+    set_rows = ([] if exhibit not in (None, "") else
+                _set_rows(store, project, set_ref, review, status, limit, source))
     names = _names(store)
     by = by or "claude-session"
     if claim:
         now = _now()
-        mine = [r["id"] for r in rows if (r["weight"] or "error") == "error" and (r["status"] == "open" or (r["status"] == "in_progress" and
-                                                                    (r["claimed_by"] == by or _stale(r["claimed_at"]))))]
+        mine = [r["id"] for r in rows + set_rows
+                if (r["weight"] or "error") == "error" and (r["status"] == "open" or (r["status"] == "in_progress" and
+                                                                        (r["claimed_by"] == by or _stale(r["claimed_at"]))))]
         if mine:
             with store.batch(store.actor if str(store.actor).startswith("mcp") else "mcp"):
                 store.db.execute(f"UPDATE feedback SET status = 'in_progress', claimed_by = ?, claimed_at = ? "
                                  f"WHERE id IN ({','.join('?' * len(mine))})", [by, now, *mine])
             rows = _rows(store, project, set_ref, review, exhibit, status, limit)
+            if source:
+                rows = [r for r in rows if r["source"] == source]
+            set_rows = ([] if exhibit not in (None, "") else
+                        _set_rows(store, project, set_ref, review, status, limit, source))
     slides: dict[int, dict] = {}
     pos = {}
+    review_slide_map = {}
+    review_verdicts = {}
     if review not in (None, ""):
-        pos = dict(store.db.execute("SELECT exhibit_id, position FROM review_slide WHERE review_id = ?", (int(review),)).fetchall())
+        review_slide_map = dict(store.db.execute("SELECT exhibit_id, position FROM review_slide WHERE review_id = ?", (int(review),)).fetchall())
+        pos = dict(review_slide_map)
+        review_row = store.db.execute("SELECT mode FROM review WHERE id = ?", (int(review),)).fetchone()
+        if review_row and review_row["mode"] == "self" and status == "open":
+            for r in store.db.execute("SELECT position, verdict, exhibit_id FROM review_self_progress WHERE review_id = ?",
+                                      (int(review),)).fetchall():
+                review_verdicts[r["position"]] = r["verdict"]
     for r in rows:
         s = slides.get(r["exhibit_id"])
         if s is None:
@@ -640,6 +815,34 @@ def inbox(store: Store, project=None, set_ref=None, review=None, exhibit=None, s
         if r["status"] == "in_progress" and r["claimed_by"] != by and not _stale(r["claimed_at"]):
             d["locked"] = f"in Arbeit von {r['claimed_by']} seit {r['claimed_at']}"
         s["items"].append(d)
+    if review_verdicts:
+        exhibit_of_pos = {p: e for e, p in review_slide_map.items()}
+        for position, verdict in sorted(review_verdicts.items()):
+            if verdict != "fix":
+                continue
+            eid = exhibit_of_pos.get(position)
+            if eid is None or eid in slides:
+                continue                                # no slide of this review, or notes already on it
+            s = slides[eid] = {**_slide_head(store, eid, position), "reviewed_versions": [], "items": []}
+            if source in (None, "owner"):
+                s["items"].append({"id": None, "ref": None, "review": int(review), "exhibit": eid,
+                                   "version": None, "source": "owner", "author": "Falk (Selbst-Review)", "kind": "comment",
+                                   "severity": None, "weight": "error", "verdict": None,
+                                   "text": "Überarbeiten ohne Notiz – nicht raten, Falk fragen", "note": None,
+                                   "status": "open", "created_at": None, "scope": "slide",
+                                   "needs_owner_input": True, "review_mode": "self", "slide_verdict": "fix"})
+    set_notes = []
+    review_info: dict[int, dict] = {}
+    for r in set_rows:
+        d = _fb_dict(store, r, names)
+        if r["review_id"] not in review_info:
+            rr = store.db.execute("SELECT * FROM review WHERE id = ?", (r["review_id"],)).fetchone()
+            review_info[r["review_id"]] = ({"project": rr["project"], "review_title": rr["title"],
+                                            "scope_label": scope_label(store, rr)} if rr else {})
+        d.update(review_info[r["review_id"]])
+        if r["status"] == "in_progress" and r["claimed_by"] != by and not _stale(r["claimed_at"]):
+            d["locked"] = f"in Arbeit von {r['claimed_by']} seit {r['claimed_at']}"
+        set_notes.append(d)
     for s in slides.values():
         checks: dict[tuple, list] = {}
         for d in s["items"]:
@@ -657,14 +860,17 @@ def inbox(store: Store, project=None, set_ref=None, review=None, exhibit=None, s
                 if len(group) > 1:
                     for d in group:
                         d["votes"] = [g["author"] for g in group]
-        s["items"].sort(key=lambda d: (d["status"] not in OPEN, d.get("weight") == "suggestion", SEV_ORDER.get(d.get("severity"), 2) if d["kind"] != "check"
-                                       else (0 if d.get("verdict") == "wrong" else 1), d["id"]))
+        s["items"].sort(key=lambda d: (0 if d.get("needs_owner_input") else 1, d["status"] not in OPEN,
+                                       d.get("weight") == "suggestion",
+                                       SEV_ORDER.get(d.get("severity"), 2) if d["kind"] != "check"
+                                       else (0 if d.get("verdict") == "wrong" else 1), d["id"] or 10**9))
         s["open"] = sum(1 for d in s["items"] if d["status"] in OPEN and d.get("weight") != "suggestion")
         s["suggestions"] = sum(1 for d in s["items"] if d["status"] in OPEN and d.get("weight") == "suggestion")
     out = sorted(slides.values(), key=lambda s: (s.get("position") or 10**6, -s["open"], s["exhibit"]))
-    total = sum(len(s["items"]) for s in out)
+    total = sum(len(s["items"]) for s in out) + len(set_notes)
     res = {"status": status, "slides": out, "items": total,
-           "stale": sum(1 for s in out for d in s["items"] if d.get("stale")), "stale_days": STALE_DAYS}
+           "stale": sum(1 for s in out for d in s["items"] if d.get("stale")) + sum(1 for d in set_notes if d.get("stale")),
+           "stale_days": STALE_DAYS, "set_notes": set_notes}
     if status == "open" and total:
         res["how"] = ("Points have a weight: 'error' (wrong or unsourced number, wrong or missing source, factual error, broken "
                       "calculation, contradiction) must be processed – it holds the slide's stage. 'suggestion' (wording, layout, "

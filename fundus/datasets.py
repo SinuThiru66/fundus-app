@@ -1210,6 +1210,8 @@ def update(store: Store, ref, changes: dict, actor: str = "cli") -> dict:
             raise ValueError(f"frequency: {' | '.join(FREQUENCIES)}")
         elif k in ("next_expected", "last_checked", "retrieved_at") and v not in (None, "") and not ISO_MONTH.match(str(v).strip()):
             raise ValueError(f"{k}: ISO month or date, e.g. 2027-09")
+        elif k == "url" and v and re.match(r"(?i)\s*(javascript|data|vbscript):", str(v)):
+            raise ValueError("url: no javascript:, data: or vbscript: addresses")
         elif k == "project":
             v = _slug(v) if v else None
         elif k == "origin":

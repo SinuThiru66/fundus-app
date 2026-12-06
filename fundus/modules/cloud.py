@@ -367,8 +367,10 @@ async def received_api(request):
                                                        decisions=body.get("decisions") or None, actor="portal"))
     if a == "reject":
         return srv._api_call(request, lambda st: pk.reject(st, rid, actor="portal"))
-    if a == "install_skill":
-        return srv._api_call(request, lambda st: pk.install_skill(st, rid, force=bool(body.get("force")), actor="portal"))
+    if a == "install_skill":   # security review 6.12.2026: the skill contains scripts that run later – terminal only
+        return srv._api_response(request, {"error": "install_skill_terminal_only", "message":
+            f"Ein Skill enthält Skripte, die später ausgeführt werden. Bitte im Terminal prüfen und installieren: "
+            f"fundus package install-skill {rid}"}, 403)
     if a == "plan":
         return srv._api_call(request, pk.plan, rid)
     return srv._api_response(request, {"error": "action: accept | reject | install_skill | plan"}, 400)

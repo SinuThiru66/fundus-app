@@ -3,6 +3,7 @@ Description=Fundus Review sync (Spark <-> Firebase review app, outgoing only)
 After=network-online.target fundus-mcp.service
 
 [Service]
+UMask=0077
 Type=simple
 WorkingDirectory=%h/Projects/Software/Fundus
 Environment=PYTHONUNBUFFERED=1

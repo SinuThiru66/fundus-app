@@ -31,6 +31,12 @@ export function svgEl(tag, attrs, ...children) {
   return node;
 }
 
+/** Keine ausführbaren Ziele aus Daten: javascript:, data:, vbscript: (nach Entfernen von Steuer- und Leerzeichen). */
+export function safeHref(v) {
+  const t = String(v ?? '').replace(/[\u0000-\u0020\u007f-\u009f]/g, '').toLowerCase();
+  return !/^(javascript|data|vbscript):/.test(t);
+}
+
 function applyAttrs(node, attrs) {
   if (!attrs) return;
   for (const [k, v] of Object.entries(attrs)) {
@@ -41,6 +47,7 @@ function applyAttrs(node, attrs) {
     else if (k === 'class') node.setAttribute('class', v);
     else if (k === 'text') node.textContent = v;
     else if (k === 'href' && node.namespaceURI === SVG_NS) node.setAttribute('href', v);
+    else if ((k === 'href' || k === 'formaction') && !safeHref(v)) continue;   // Sicherheitsprüfung 6.12.2026: keine javascript:-Links aus Daten
     else node.setAttribute(k, v === true ? '' : v);
   }
 }

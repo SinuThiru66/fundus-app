@@ -67,8 +67,8 @@ PROJECT_CLIENTS = {"acme-dealerships": ("Acme AG", ["Acme"]), "northwind": ("Nor
 SKILL_DIR = _config.mck_skill_dir()   # $FUNDUS_MCK_SKILL / config mck_skill, default ~/.claude/skills/mck-exhibit
 PREVIEW_W = 640
 MAX_SCRIPT = 60000
-FILE_RE = re.compile(r"([0-9a-f]{64})\.(png|preview\.png|html|svg|py)")
-CTYPES = {"png": "image/png", "preview.png": "image/png", "html": "text/html; charset=utf-8",
+FILE_RE = re.compile(r"([0-9a-f]{64})\.(png|preview\.png|w2400\.webp|html|svg|py)")
+CTYPES = {"png": "image/png", "preview.png": "image/png", "w2400.webp": "image/webp", "html": "text/html; charset=utf-8",
           "svg": "image/svg+xml", "py": "text/plain; charset=utf-8"}
 # slugs that are generic deck elements: an order prefix in front of them is part of the identity ('11-divider')
 GENERIC = {"section", "divider", "sec", "appendix", "part", "chapter", "kapitel", "separator", "trenner", "abschnitt"}
@@ -619,9 +619,9 @@ def resolve_file(store: Store, name: str, project: str | None = None, include_in
     Returns (path, content type, exhibit id); ValueError bad name, LookupError unknown, PermissionError internal."""
     m = FILE_RE.fullmatch(name or "")
     if not m:
-        raise ValueError("bad file name (expected <sha256>.png|preview.png|html|svg|py)")
+        raise ValueError("bad file name (expected <sha256>.png|preview.png|w2400.webp|html|svg|py)")
     sha, ext = m.groups()
-    col = {"png": "png_sha", "preview.png": "png_sha", "html": "html_sha", "svg": "html_sha", "py": "script_sha"}[ext]
+    col = {"png": "png_sha", "preview.png": "png_sha", "w2400.webp": "png_sha", "html": "html_sha", "svg": "html_sha", "py": "script_sha"}[ext]
     rows = store.db.execute(f"SELECT e.id, e.visibility, e.project FROM exhibit_version v JOIN exhibit e ON e.id = v.exhibit_id "
                             f"WHERE v.{col} = ?", (sha,)).fetchall()
     if not rows:
@@ -630,6 +630,9 @@ def resolve_file(store: Store, name: str, project: str | None = None, include_in
     if not ok:
         raise PermissionError("internal exhibit; pass ?project=<its project>")
     p = file_path(store, sha, ext)
+    if ext == "w2400.webp" and not p.is_file():
+        from fundus import image_tiers           # made on the first request (LookupError if the PNG is missing)
+        p = image_tiers.ensure_tier(store, sha, "w2400")
     if not p.is_file():
         raise LookupError("not found")
     return p, CTYPES[ext], ok[0][0]
@@ -2015,6 +2018,89 @@ def _resolve(store: Store, ref, include_internal=False, project=None):
     return vis[0]
 
 
+# ------------------------------------------------------------------ speaker notes (0.3.7 WP-S5b)
+NOTES_MAX = 4000
+
+
+def set_speaker_notes(store: Store, ref, text: str | None, project: str | None = None, actor: str = "exhibits") -> dict:
+    """Speaker notes of one slide (per slide, not per version; shown by the app and HTML presentations). Line breaks stay,
+    only outer whitespace is trimmed; empty/None removes them. The changelog records only the length, never the text."""
+    from fundus import locks
+    notes = str(text or "").strip() or None
+    if notes and len(notes) > NOTES_MAX:
+        raise ValueError(f"speaker_notes: höchstens {NOTES_MAX} Zeichen")
+    row = _resolve(store, ref, True, project)
+    eid = row["id"]
+    locks.guard_exhibit(store, eid, "changing the speaker notes")
+    with store.batch(actor):
+        store.db.execute("UPDATE exhibit SET speaker_notes = ?, updated_at = ? WHERE id = ?", (notes, _now(), eid))
+        store.log("exhibit", eid, "update", {"speaker_notes": {"chars": len(notes) if notes else 0}})
+    return {"id": eid, "slug": row["slug"], "speaker_notes": notes}
+
+
+def read_notes_md(text: str) -> dict[str, str]:
+    """'## <key>' sections of a notes file -> {key: text} (same rules as read_notes of the mck-present skill: text before
+    the first heading is ignored, each section is stripped)."""
+    notes, key, buf = {}, None, []
+    for line in (text or "").splitlines():
+        m = re.match(r"^##\s+(.+?)\s*$", line)
+        if m:
+            if key is not None:
+                notes[key] = "\n".join(buf).strip()
+            key, buf = m.group(1).strip(), []
+        elif key is not None:
+            buf.append(line)
+    if key is not None:
+        notes[key] = "\n".join(buf).strip()
+    return notes
+
+
+def import_notes(store: Store, md_path, project: str, set_ref=None, deck=None, actor: str = "exhibits",
+                 dry_run: bool = False) -> dict:
+    """Speaker notes from a NOTES.md ('## <key>' sections): key = slug of a slide in the project (or in the set `set_ref`)
+    or a number = position in the deck `deck`. Unknown keys and numbers without a deck land in `skipped`."""
+    from fundus import decks as _decks
+    project = _slug(project or "")
+    if not project:
+        raise ValueError("project: the project of the slides")
+    notes = read_notes_md(Path(md_path).expanduser().read_text(encoding="utf-8"))
+    set_id = resolve_set(store, set_ref, project)["id"] if set_ref else None
+    by_pos = {}
+    if deck is not None:
+        by_pos = {int(x["position"]): x["id"] for x in _decks.get_sequence(store, deck, project)["slides"]}
+    plan, skipped = [], []
+    for key, text in notes.items():
+        if re.fullmatch(r"\d+", key):
+            if deck is None:
+                skipped.append({"key": key, "reason": "number without deck"})
+            elif int(key) not in by_pos:
+                skipped.append({"key": key, "reason": "no such position in the deck"})
+            else:
+                plan.append((key, by_pos[int(key)], text))
+            continue
+        sql, args = "SELECT id FROM exhibit WHERE project = ? AND slug = ?", [project, exhibit_slug(key)]
+        if set_id is not None:
+            sql += " AND set_id = ?"
+            args.append(set_id)
+        rows = store.db.execute(sql + " ORDER BY id", args).fetchall()
+        if not rows:
+            skipped.append({"key": key, "reason": "no slide with this slug"})
+        elif len(rows) > 1:
+            skipped.append({"key": key, "reason": "slug in several slide sets: pass the set"})
+        else:
+            plan.append((key, rows[0][0], text))
+    done = 0
+    for key, eid, text in plan:
+        if not dry_run:
+            try:
+                set_speaker_notes(store, eid, text, actor=actor)
+            except (PermissionError, ValueError) as e:
+                skipped.append({"key": key, "reason": str(e)[:200]})
+                continue
+        done += 1
+    return {"set": done, "skipped": skipped, "dry_run": bool(dry_run)}
+
+
 def _density_brief(v) -> str | None:
     try:
         return json.loads(v["density"]).get("verdict") if v["density"] else None
@@ -2114,7 +2200,10 @@ def get(store: Store, ref, include_internal: bool = False, project: str | None =
     if rl:
         out["in_review"] = rl            # frozen while these reviews run (no new version until they end)
     out["policy"] = policy(store)
-    return {k: v for k, v in out.items() if v not in (None, "", [], {})}
+    out = {k: v for k, v in out.items() if v not in (None, "", [], {})}
+    if "speaker_notes" in row.keys():      # 0.3.7 migration 7: always present (None = no notes)
+        out["speaker_notes"] = row["speaker_notes"] or None
+    return out
 
 
 def versions(store: Store, ref, include_internal: bool = False, project: str | None = None) -> dict:

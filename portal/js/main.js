@@ -27,7 +27,9 @@ import * as forschung from './views/forschung.js';
 import * as heute from './views/heute.js';
 import * as belege from './views/belege.js';
 import * as lebenszyklus from './views/lebenszyklus.js';
+import * as selbstreview from './views/selbstreview.js';
 import './lib/palette.js';   // Befehlspalette ⌘K (window.fundusPalette)
+import { autoStart as whatsNew } from './lib/whatsnew.js';   // „Was ist neu“-Tour nach einem Update (0.3.6)
 
 const VIEWS = [{ id: 'heute', label: 'Heute', view: heute }, { id: 'folien', label: 'Folien', view: folien }, { id: 'pruefungen', label: 'Prüfungen', view: pruefungen },
   { id: 'belege', label: 'Belege', view: belege }, { id: 'lebenszyklus', label: 'Archiv & Papierkorb', view: lebenszyklus },
@@ -36,6 +38,7 @@ const VIEWS = [{ id: 'heute', label: 'Heute', view: heute }, { id: 'folien', lab
   { id: 'datenqualitaet', label: 'Datenqualität', view: datenqualitaet }, { id: 'papierkorb', label: 'Papierkorb', view: lebenszyklus },
   { id: 'archiv', label: 'Archiv', view: lebenszyklus }, { id: 'daten', label: 'Datensätze', view: daten },
   { id: 'forschung', label: 'Forschung', view: forschung },
+  { id: 'selbstreview', label: 'Selbst-Review', view: selbstreview },
   { id: 'erhalten', label: 'Erhaltene Foliensätze', view: austausch }, { id: 'gesendet', label: 'Gesendet', view: austausch.gesendet },
 
   { id: 'verwaltung', label: 'Verwaltung', view: verwaltung }];
@@ -411,18 +414,20 @@ function render() {
   fetch('/api/usage', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ view: v.id }) }).catch(() => {});
 }
 
-/** Gesundheit der Suche (GET /api/health): fällt die semantische Suche aus, sagt es die Statuszeile. */
+/** Gesundheit der Suche (GET /api/health): fällt die semantische Suche aus, sagt es die Statuszeile. Liefert die
+ * Fundus-Version des Servers (für „Was ist neu“) oder null. */
 async function checkHealth() {
   try {
     const r = await fetch('/api/health', { cache: 'no-store' });
-    if (!r.ok) return;
+    if (!r.ok) return null;
     const h = await r.json();
     const sst = h.search?.state;
     if (sst === 'degraded' || sst === 'down') {
       setStatus(sst === 'down' ? 'crit' : 'warn', h.search.last_fallback?.label || h.search.label || 'Semantische Suche gestört – nur Volltext');
       document.getElementById('sidebar-status').title = `${h.search.fallbacks ?? 0} von ${h.search.searches ?? 0} Suchen der letzten ${h.search.hours ?? 24} Std. ohne Embeddings`;
     }
-  } catch { /* Server kurz weg */ }
+    return h.version ?? null;
+  } catch { return null; /* Server kurz weg */ }
 }
 window.addEventListener('hashchange', render);
 
@@ -449,7 +454,7 @@ const LOADED = { js: verOf(document.querySelector('script[src*="main.js"]')?.get
 let lastInput = Date.now();
 for (const ev of ['pointerdown', 'keydown', 'wheel', 'touchstart', 'input']) addEventListener(ev, () => { lastInput = Date.now(); }, { passive: true, capture: true });
 const idle = () => Date.now() - lastInput > 30000 && !document.hidden && !document.querySelector('dialog[open]')
-  && !document.activeElement?.closest?.('input, textarea, select, [contenteditable]');
+  && !document.activeElement?.closest?.('input, textarea, select, [contenteditable]') && !document.querySelector('.wn-pop');
 const dataSig = () => JSON.stringify([arr(overview?.projects).map((p) => [p.project, p.exhibits, p.versions, p.updated_at, p.archived,
   arr(p.sets).map((x) => [x.id, x.exhibits, x.updated_at]), arr(p.datasets).map((x) => [x.id, x.title, x.icon])]), fbCounts?.open, fbCounts?.decisions, arr(saved).map((c) => [c.id, c.slides]), trashN, archiveN, receivedNew,
   (research?.stats ?? research)?.hypotheses ?? null]);
@@ -467,6 +472,8 @@ function apply() {
 }
 function offer(what) {
   if (pending === 'code') return;
+  // im Selbst-Review nicht neu zeichnen: eigene Notizen ändern die Zahlen, die Ansicht hält sich selbst aktuell
+  if (what === 'data' && currentView().id === 'selbstreview') return;
   pending = what;
   if (idle()) { apply(); return; }
   const go = el('button.btn.btn--primary.btn--small', { type: 'button' }, what === 'code' ? 'Neu laden' : 'Aktualisieren');
@@ -496,6 +503,6 @@ setInterval(checkUpdates, 60000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) checkUpdates(); });
 
 buildNav();
-refreshNav().then(checkHealth);
+refreshNav().then(checkHealth).then((v) => whatsNew(v)).catch(() => {});
 render();
 setInterval(checkHealth, 5 * 60000);

@@ -1543,14 +1543,14 @@ def fundus_review(action: str = "list", project: str | None = None, slides: list
 
 def fundus_feedback(project: str | None = None, set: str | None = None, review: int | None = None,
                     exhibit: str | None = None, status: str = "open", claim: bool = True, by: str | None = None,
-                    limit: int = 200) -> str:
-    """The feedback inbox – use it when Falk says to work in the feedback on the slides. Points grouped per slide:
-    ref, current version, urls, paths and every point (id, author, kind, severity, verdict, target, text, note,
-    age_days; stale > 14 days first). Filter by project, set, review or exhibit; status: open | decision | done |
-    all; claim=true marks them in progress for you (by). Close EVERY point with fundus_feedback_resolve and report
-    what you incorporated, rejected and what Falk must decide. Details: fundus_help('slides')"""
+                    limit: int = 200, source: str | None = None) -> str:
+    """The feedback inbox – points grouped per slide: ref, current version, urls, paths and every point (id, author, kind,
+    severity, verdict, target, text, note, age_days). Each point also carries review_mode, slide_verdict, scope ('set' for
+    a whole-set note), overlay_png/overlay_path and, for a fix without a note, a pseudo-point needs_owner_input
+    ('Falk fragen'). Filter by project, set, review or exhibit; status: open | decision | done | all; source: owner | person | ai.
+    claim=true marks them in progress. Details: fundus_help('slides')"""
     return _run(rv.inbox, project=project, set_ref=set, review=review, exhibit=exhibit, status=status,
-                claim=claim and status == "open", by=by or _session_name(), limit=limit)
+                claim=claim and status == "open", by=by or _session_name(), limit=limit, source=source)
 
 
 def fundus_feedback_resolve(ids: list[str], outcome: str, note: str = "", version: int | None = None,
@@ -1727,7 +1727,7 @@ def _counted(fn):
 
 
 async def exhibit_file(request):
-    """GET /exhibits/<sha256>.png | .preview.png | .html | .svg | .py – stored exhibit files, read-only. Only hash names
+    """GET /exhibits/<sha256>.png | .preview.png | .w2400.webp | .html | .svg | .py – stored exhibit files, read-only. Only hash names
     pass (no paths); files of internal exhibits need ?project=<its project> (or include_internal=1)."""
     from starlette.responses import FileResponse, PlainTextResponse
     name = request.path_params.get("name", "")
@@ -1738,7 +1738,7 @@ async def exhibit_file(request):
             path, ctype, eid = ex.resolve_file(st, name, project=qp.get("project"),
                                                include_internal=qp.get("include_internal") in ("1", "true"))
             # the gallery's lightbox is browsing, not reuse: it does not count as a view (src=gallery)
-            if not name.endswith(".preview.png") and request.method == "GET" and qp.get("src") != "gallery":
+            if not name.endswith((".preview.png", ".w2400.webp")) and request.method == "GET" and qp.get("src") != "gallery":
                 ex.record_view(st, eid, "http")
     except ValueError as e:
         return PlainTextResponse(str(e), status_code=400)
@@ -1784,6 +1784,50 @@ async def _json_body(request):
     if not isinstance(body, dict):
         return None, _api_response(request, {"error": "invalid body"}, 400)
     return body, None
+
+
+async def deck_api(request):
+    """POST /api/decks/{did} {"short_label"?: str | null, "default"?: bool} – short label (≤ 24 characters) and default
+    deck mark of an ordered deck (0.3.7, shown by the iPhone app); at least one field. Answers the deck."""
+    from fundus import decks
+    body, err = await _json_body(request)
+    if err:
+        return err
+    did = request.path_params["did"]
+    has_label, has_default = "short_label" in body, "default" in body
+    if not (has_label or has_default):
+        return _api_response(request, {"error": "give 'short_label' and/or 'default'"}, 400)
+    label = body.get("short_label")
+    if has_label and not (label is None or isinstance(label, str)):
+        return _api_response(request, {"error": "'short_label' must be text or null"}, 400)
+    if has_default and not isinstance(body.get("default"), bool):
+        return _api_response(request, {"error": "'default' must be true or false"}, 400)
+
+    def run(st):
+        seq = decks.get_sequence(st, did)                # 404 before any change
+        if has_default and not seq.get("set_id"):
+            raise ValueError("deck has no slide set")
+        if has_label and len(" ".join(str(label or "").split())) > decks.LABEL_MAX:
+            raise ValueError(f"short_label: höchstens {decks.LABEL_MAX} Zeichen")
+        if has_label:
+            decks.set_label(st, did, label, actor="portal")
+        if has_default:
+            decks.set_default(st, did, body["default"], actor="portal")
+        return decks.get_sequence(st, did)
+    return _api_call(request, run)
+
+
+async def exhibit_notes_api(request):
+    """POST /api/exhibit-notes {"id": <slide id>, "speaker_notes": str | null} – speaker notes of one slide (0.3.7)."""
+    body, err = await _json_body(request)
+    if err:
+        return err
+    eid, text = body.get("id"), body.get("speaker_notes")
+    if not isinstance(eid, int) or isinstance(eid, bool) or eid <= 0:
+        return _api_response(request, {"error": "'id' must be the slide id"}, 400)
+    if "speaker_notes" not in body or not (text is None or isinstance(text, str)):
+        return _api_response(request, {"error": "'speaker_notes' must be text or null"}, 400)
+    return _api_call(request, lambda st: ex.set_speaker_notes(st, str(eid), text, actor="portal"))
 
 
 async def exhibit_sharing(request):
@@ -2000,7 +2044,9 @@ async def admin_api(request):
     GET  /api/admin/settings – every setting with origin (API keys only as set/not set) · /api/admin/system – overview
          /api/admin/logs?limit=100&level=WARNING – the recent WARNING+ records of this process (fundus/log.py RECENT)
     POST /api/admin/settings {changes: {key: value}} – save (empty value = default; for a key: delete)
-         /api/admin/test/llm {draft, vision} · /api/admin/test/gemini {draft} – test the form's values without saving."""
+         /api/admin/test/llm {draft, vision} · /api/admin/test/gemini {draft} – test the form's values without saving.
+    Devices of the iPhone app (0.3.7, fundus/devices.py): GET /api/admin/devices – list without hashes ·
+    POST /api/admin/devices {"action": "create", "name"} | {"action": "revoke", "id"} (same origin like every POST here)."""
     from starlette.concurrency import run_in_threadpool
     from fundus import admin
     sub = request.path_params.get("sub", "settings")
@@ -2011,6 +2057,9 @@ async def admin_api(request):
             return await run_in_threadpool(_api_call, request, admin.system)
         if sub == "setup":
             return await run_in_threadpool(_api_call, request, admin.setup_state)
+        if sub == "devices":
+            from fundus import devices
+            return await run_in_threadpool(_api_call, request, lambda st: {"items": devices.listing(st)})
         if sub == "logs":
             qp = request.query_params
             try:
@@ -2028,6 +2077,8 @@ async def admin_api(request):
         if sub == "settings":
             changes = body.get("changes")
             return await run_in_threadpool(_api_call, request, lambda st: admin.save(changes, st))
+        if sub == "devices":
+            return await run_in_threadpool(_api_call, request, lambda st: _admin_devices(st, body, request))
         if sub == "test/llm":
             return _api_response(request, await run_in_threadpool(admin.test_llm, draft, bool(body.get("vision"))))
         if sub == "test/gemini":
@@ -2037,14 +2088,32 @@ async def admin_api(request):
     return _api_response(request, {"error": "not found"}, 404)
 
 
+def _admin_devices(st, body: dict, request) -> dict:
+    """POST /api/admin/devices: {"action": "create", "name"} → the device with its token (shown once in the portal, never
+    stored there) | {"action": "revoke", "id"}. The pairing link uses the address the portal was opened with."""
+    from fundus import devices
+    action = body.get("action")
+    if action == "create":
+        # behind `tailscale serve` (HTTPS for the iPhone app) the proxy sends X-Forwarded-Proto: https; the host itself has
+        # already passed HostGuard, and a spoofed header only changes the link shown to the person who sent it
+        proto = (request.headers.get("x-forwarded-proto") or "").lower()
+        scheme = proto if proto in ("http", "https") else request.url.scheme
+        base = f"{scheme}://{request.headers.get('host') or request.url.netloc}"
+        return devices.create(st, body.get("name") or "", actor="portal", base_url=base)
+    if action == "revoke":
+        return devices.revoke(st, body.get("id"), actor="portal")
+    raise ValueError("action: create | revoke")
+
+
 async def health_api(request):
     """GET /api/health[?refresh=1] – state of semantic search for the portal (sidebar dot, system tab): language model on/off
     and models, embedding endpoint probe (cached 60 s; refresh=1 probes now), searches and fallbacks of the last 24 h, last
-    fallback with its reason in words (fundus/health.py; shape in docs/v0.3/API.md)."""
+    fallback with its reason in words (fundus/health.py; shape in docs/v0.3/API.md). `version` is the Fundus version of
+    this server (pyproject.toml); the portal shows its "Was ist neu" tour when it changes (0.3.6)."""
     from starlette.concurrency import run_in_threadpool
     from fundus import health
     force = request.query_params.get("refresh") in ("1", "true")
-    return await run_in_threadpool(_api_call, request, lambda st: health.health(st, force=force))
+    return await run_in_threadpool(_api_call, request, lambda st: {**health.health(st, force=force), "version": _fundus_version()})
 
 
 PORTAL_VIEW = re.compile(r"^[a-z][a-z0-9_-]{0,39}$")
@@ -2207,7 +2276,8 @@ async def reviewers_api(request):
 async def reviews_api(request):
     """GET /api/reviews[?project=p] | /api/reviews/<id>. POST /api/reviews {project, slides | set | deck, title, people,
     gemini, focus, expires_days} creates a review (then checks its source links in the background);
-    POST /api/reviews/<id> {action: invite | revoke | close, people | person}."""
+    POST /api/reviews {mode:'self', project, slides | set | deck} returns the open self-review of the same scope or
+    creates one; POST /api/reviews/<id> {action: invite | revoke | close | rerun | self_verdict | self_undo | self_pos, people | person}."""
     rid = request.path_params.get("rid")
     if request.method == "GET":
         if request.url.path.endswith("/models"):
@@ -2235,7 +2305,18 @@ async def reviews_api(request):
         if act == "rerun":
             _start_gemini(int(rid), retry=True)
             return _api_call(request, rv.get, rid)
-        return _api_response(request, {"error": "action must be invite, revoke, close or rerun"}, 400)
+        from fundus import self_review as sr
+        if act == "self_verdict":
+            return _api_call(request, sr.verdict, rid, body.get("position"), body.get("verdict"), actor="portal")
+        if act == "self_undo":
+            return _api_call(request, sr.undo, rid, body.get("position"), actor="portal")
+        if act == "self_pos":
+            return _api_call(request, sr.set_pos, rid, body.get("position"), actor="portal")
+        return _api_response(request, {"error": "action must be invite, revoke, close, rerun, self_verdict, self_undo or self_pos"}, 400)
+    if body.get("mode") == "self":
+        from fundus import self_review as sr
+        return _api_call(request, sr.start, str(body.get("project") or ""), set_ref=body.get("set"),
+                         deck=body.get("deck"), slides=body.get("slides") or None)
     people = body.get("people") or []
     if not isinstance(people, list):
         return _api_response(request, {"error": "'people' must be a list"}, 400)
@@ -2252,9 +2333,13 @@ async def reviews_api(request):
 
 
 async def feedback_api(request):
-    """GET /api/feedback?project&set&review&exhibit&status[&limit=300, at most 3000] – the inbox grouped per slide (no claiming);
-    GET /api/feedback/counts?project – open points per slide. POST {exhibit, text, severity} adds Falk's own point;
+    """GET /api/feedback?project&set&review&exhibit&status[&source=owner|person|ai][&limit=300, at most 3000] – the inbox grouped
+    per slide (no claiming); GET /api/feedback/counts?project – open points per slide.
+    POST {exhibit, text, severity, kind, shape, weight, review, scope} adds one of Falk's own points (scope 'slide' by
+    default, scope 'set' – a note on the whole slide set; then exhibit is not needed and review is required).
     POST {id, action: 'reopen', instruction} reopens one (e.g. after a decision).
+    POST {id, action: 'edit', text, shape?, weight?} – edit one of Falk's own open points.
+    POST {id, action: 'withdraw'} – withdraw one of Falk's own open point.
     POST {ids: ['F-1', …], action: 'accept', note?} – bulk 'wie vorgeschlagen' (decision points back to open with the
     proposal as instruction, open points get it as instruction) → {accepted, skipped}.
     POST {ids, action: 'resolve', outcome, note, version?} – bulk close as Falk (outcome incorporated | answered | rejected |
@@ -2266,19 +2351,53 @@ async def feedback_api(request):
                                                   "status": rv.slide_status(st, qp.get("project") or None) if qp.get("project") else {}})
         return _api_call(request, rv.inbox, project=qp.get("project") or None, set_ref=qp.get("set") or None,
                          review=qp.get("review") or None, exhibit=qp.get("exhibit") or None, status=qp.get("status") or "open",
-                         limit=min(int(qp.get("limit") or 300) if str(qp.get("limit") or "300").isdigit() else 300, 3000))
+                         limit=min(int(qp.get("limit") or 300) if str(qp.get("limit") or "300").isdigit() else 300, 3000),
+                         source=qp.get("source") or None)
     body, err = await _json_body(request)
     if err:
         return err
     if body.get("action") == "reopen":
         return _api_call(request, rv.reopen, body.get("id"), body.get("instruction"), actor="portal")
+    if body.get("action") == "edit":
+        return _api_call(request, rv.edit_own, body.get("id"), str(body.get("text") or ""),
+                         shape=body.get("shape"), weight=body.get("weight"), actor="portal")
+    if body.get("action") == "withdraw":
+        return _api_call(request, rv.withdraw_own, body.get("id"), actor="portal")
     if body.get("action") == "accept":
         return _api_call(request, rv.accept_as_proposed, body.get("ids") or [], note=body.get("note"), actor="portal")
     if body.get("action") == "resolve":
         return _api_call(request, rv.resolve, body.get("ids") or [], body.get("outcome") or "", body.get("note") or "",
                          version=body.get("version"), by="Falk (Portal)", actor="portal")
+    scope = body.get("scope") or "slide"
     return _api_call(request, rv.add, body.get("exhibit"), str(body.get("text") or ""), source="owner",
-                     severity=body.get("severity") or None, version=body.get("version"), actor="portal")
+                     severity=body.get("severity") or None, version=body.get("version"),
+                     kind=body.get("kind") or "comment", shape=body.get("shape"), weight=body.get("weight"),
+                     scope=scope, review_id=body.get("review"), actor="portal")
+
+
+async def review_overview_api(request):
+    """GET /api/reviews/<id>/overview – the finish overview of a self-review: counts, per-slide rows (with preview),
+    the set notes."""
+    rid = request.path_params.get("rid")
+    from fundus import self_review as sr
+    return _api_call(request, sr.overview, rid)
+
+
+async def feedback_overlay_api(request):
+    """GET /api/feedback/<id>/overlay.png – the slide PNG of the feedback point's version with the drawn shape
+    (Pillow, magenta with halo); 404 when there is no shape or the PNG is gone."""
+    from starlette.responses import FileResponse
+    from fundus import overlay as ov
+    try:
+        with _lock:
+            p = ov.render(_store(), int(request.path_params.get("fid")))
+    except LookupError as e:
+        return _api_response(request, {"error": str(e.args[0]) if e.args else "not found"}, 404)
+    except (ValueError, sqlite3.Error) as e:
+        return _api_response(request, {"error": str(e)}, 400)
+    if p is None:
+        return _api_response(request, {"error": "kein Overlay (keine Form oder kein PNG)"}, 404)
+    return FileResponse(p, media_type="image/png", headers={"Cache-Control": "private, max-age=60"})
 
 
 async def slide_review_api(request):
@@ -2787,6 +2906,8 @@ def build_server():
     server.custom_route("/exhibits/{name}", methods=["GET", "HEAD"], name="exhibit_file", include_in_schema=False)(exhibit_file)
     server.custom_route("/api/exhibits", methods=["GET"], name="exhibit_api", include_in_schema=False)(exhibit_api)
     server.custom_route("/api/exhibits/sharing", methods=["POST"], name="exhibit_sharing", include_in_schema=False)(exhibit_sharing)
+    server.custom_route("/api/exhibit-notes", methods=["POST"], name="exhibit_notes_api", include_in_schema=False)(exhibit_notes_api)
+    server.custom_route("/api/decks/{did:int}", methods=["POST"], name="deck_api", include_in_schema=False)(deck_api)
     server.custom_route("/api/exhibits/move", methods=["POST"], name="move_api", include_in_schema=False)(move_api)
     server.custom_route("/api/exhibits/export.pptx", methods=["GET"], name="exhibit_pptx_export", include_in_schema=False)(exhibit_pptx)
     server.custom_route("/api/names", methods=["POST"], name="names", include_in_schema=False)(names)
@@ -2798,8 +2919,10 @@ def build_server():
     server.custom_route("/api/reviews", methods=["GET", "POST"], name="reviews_api", include_in_schema=False)(reviews_api)
     server.custom_route("/api/reviews/models", methods=["GET"], name="review_models", include_in_schema=False)(reviews_api)
     server.custom_route("/api/reviews/{rid:int}", methods=["GET", "POST"], name="review_api", include_in_schema=False)(reviews_api)
+    server.custom_route("/api/reviews/{rid:int}/overview", methods=["GET"], name="review_overview", include_in_schema=False)(review_overview_api)
     server.custom_route("/api/feedback", methods=["GET", "POST"], name="feedback_api", include_in_schema=False)(feedback_api)
     server.custom_route("/api/feedback/counts", methods=["GET"], name="feedback_counts", include_in_schema=False)(feedback_api)
+    server.custom_route("/api/feedback/{fid:int}/overlay.png", methods=["GET"], name="feedback_overlay", include_in_schema=False)(feedback_overlay_api)
     server.custom_route("/api/slide-search", methods=["GET"], name="slide_search", include_in_schema=False)(slide_search_api)
     server.custom_route("/api/collections", methods=["GET", "POST"], name="collections_api", include_in_schema=False)(collections_api)
     server.custom_route("/api/collections/{cid:int}", methods=["GET", "POST"], name="collection_api", include_in_schema=False)(collections_api)
@@ -2876,6 +2999,56 @@ def wait_for_address(host: str, port: int, timeout: float = 120.0, step: float =
         time.sleep(step)
 
 
+class HostGuard:
+    """ASGI wrapper for the whole app (security review 6.12.2026): the MCP SDK's DNS-rebinding check covered only /mcp, so a
+    web page that rebinds its own name to this server could use the portal API as "same origin". Every HTTP request must
+    carry an allowed Host header (421 otherwise). Responses also get frame protection (no framing by other sites) and a
+    same-origin referrer policy; the portal itself may still frame its own slide previews."""
+
+    def __init__(self, app, hosts: list[str]):
+        self.app = app
+        exact, prefixes = set(), []
+        for h in hosts:
+            h = h.lower()
+            if h.endswith(":*"):
+                prefixes.append(h[:-1])                    # "127.0.0.1:*" → any port
+            else:
+                exact.add(h)
+                name = h.rsplit(":", 1)[0]
+                if name.endswith(".ts.net"):
+                    exact.add(name)                        # tailscale serve (HTTPS on 443) keeps the bare name
+        self.exact, self.prefixes = exact, tuple(prefixes)
+
+    def allowed(self, host: str) -> bool:
+        host = (host or "").lower()
+        return host in self.exact or (bool(self.prefixes) and host.startswith(self.prefixes))
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] not in ("http", "websocket"):
+            return await self.app(scope, receive, send)
+        host = next((v.decode("latin-1") for k, v in scope.get("headers", []) if k == b"host"), "")
+        if not self.allowed(host):
+            if scope["type"] == "websocket":
+                return await send({"type": "websocket.close", "code": 1008})
+            body = b'{"error":"bad_host","message":"Host not allowed"}'
+            await send({"type": "http.response.start", "status": 421,
+                        "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]})
+            return await send({"type": "http.response.body", "body": body})
+
+        async def send_with_headers(msg):
+            if msg["type"] == "http.response.start":
+                headers = list(msg.get("headers", []))
+                names = {k.lower() for k, _ in headers}
+                headers.append((b"content-security-policy", b"frame-ancestors 'self'"))   # enforced next to any own CSP
+                if b"x-frame-options" not in names:
+                    headers.append((b"x-frame-options", b"SAMEORIGIN"))
+                if b"referrer-policy" not in names:
+                    headers.append((b"referrer-policy", b"same-origin"))
+                msg = {**msg, "headers": headers}
+            await send(msg)
+        return await self.app(scope, receive, send_with_headers)
+
+
 def serve(server, host: str, port: int) -> int:
     """Run the streamable-HTTP app with uvicorn (instead of MCPServer.run): SO_REUSEADDR (uvicorn's own socket), a graceful
     shutdown limited to GRACEFUL_SECONDS (open MCP streams and the portal's long requests are cut after that), SIGTERM /
@@ -2883,8 +3056,9 @@ def serve(server, host: str, port: int) -> int:
     SIGTERM' – a clean stop for systemd – within about GRACEFUL_SECONDS). Returns the exit code otherwise: 0, or 3 when the
     socket could not be bound."""
     import uvicorn
-    app = server.streamable_http_app(streamable_http_path="/mcp", transport_security=transport_security(host, port),
-                                     host=host)
+    security = transport_security(host, port)
+    app = server.streamable_http_app(streamable_http_path="/mcp", transport_security=security, host=host)
+    app = HostGuard(app, security.allowed_hosts)
     config = uvicorn.Config(app, host=host, port=port, log_level=server.settings.log_level.lower(),
                             timeout_graceful_shutdown=GRACEFUL_SECONDS)
     _quiet_polling_access_log()
@@ -2899,12 +3073,15 @@ def serve(server, host: str, port: int) -> int:
 # The portal's sidebar asks these every 60 s (portal/js/main.js refreshNav + the version check of index.html): polling, not
 # use. Their access-log lines are dropped, so log-based usage counts (and the journal) only show real requests (0.3).
 POLL_PATHS = frozenset({"/api/exhibits", "/api/feedback/counts", "/api/collections", "/api/trash", "/api/archive",
-                        "/api/received", "/api/research", "/api/health", "/portal/index.html", "/portal/"})
+                        "/api/received", "/api/research", "/api/health", "/portal/index.html", "/portal/",
+                        "/api/app/v1/library"})
+POLL_POST_PATHS = frozenset({"/api/app/v1/changes"})     # the iPhone app's sync check (0.3.7)
 
 
 def is_polling(method: str, path: str) -> bool:
-    """A sidebar/status poll of the portal (GET of one of POLL_PATHS, any query string)."""
-    return method in ("GET", "HEAD") and path.split("?", 1)[0] in POLL_PATHS
+    """A sidebar/status poll of the portal (GET of one of POLL_PATHS, any query string) or the app's sync check."""
+    p = path.split("?", 1)[0]
+    return (method in ("GET", "HEAD") and p in POLL_PATHS) or (method == "POST" and p in POLL_POST_PATHS)
 
 
 def _quiet_polling_access_log() -> None:

@@ -639,6 +639,7 @@ CREATE TABLE IF NOT EXISTS exhibit (
   sources         TEXT,                      -- source line items joined with ' · '
   notes           TEXT,
   body_text       TEXT,
+  speaker_notes   TEXT,                      -- 0.3.7: speaker notes per slide (not per version), ≤ 4000 characters
   palette         TEXT,                      -- blue | hsg (of the current version)
   language        TEXT,                      -- de | en
   deck            TEXT,                      -- latest deck it was copied into (project-relative folder)
@@ -719,6 +720,8 @@ CREATE TABLE IF NOT EXISTS exhibit_sequence (
   matched    INTEGER,
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  short_label TEXT,                      -- 0.3.7: short name for the app (≤ 24 characters)
+  is_default  INTEGER NOT NULL DEFAULT 0,  -- 0.3.7: the set's default deck (one per set, index from migration 6)
   UNIQUE (project, name)
 );
 CREATE TABLE IF NOT EXISTS exhibit_sequence_item (
@@ -800,9 +803,34 @@ CREATE TABLE IF NOT EXISTS review (
   created_at   TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   published_at TEXT,
   completed_at TEXT,                          -- every invited person has finished (links stay readable until they expire)
-  closed_at    TEXT
+  closed_at    TEXT,
+  mode         TEXT NOT NULL DEFAULT 'external' CHECK (mode IN ('external','self')),   -- 0.3.6: self-review by the owner
+  self_pos     INTEGER                        -- self-review: last position
 );
 CREATE INDEX IF NOT EXISTS ix_review_project ON review(project);
+-- Self-review (0.3.6): the owner's verdict per position; never raises a verification stage.
+CREATE TABLE IF NOT EXISTS review_self_progress (
+  review_id  INTEGER NOT NULL REFERENCES review(id) ON DELETE CASCADE,
+  position   INTEGER NOT NULL,
+  exhibit_id INTEGER REFERENCES exhibit(id) ON DELETE SET NULL,
+  version    INTEGER,
+  verdict    TEXT NOT NULL CHECK (verdict IN ('ok','fix','cut')),
+  trash_id   INTEGER,
+  done_at    TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (review_id, position)
+);
+-- iPhone app (0.3.7): device tokens. Only the sha256 of the token is stored (fundus/devices.py); the token is shown once.
+CREATE TABLE IF NOT EXISTS app_device (
+  id           INTEGER PRIMARY KEY,
+  name         TEXT NOT NULL,
+  token_hash   TEXT NOT NULL UNIQUE,          -- sha256 hex of the token, never the token
+  scope        TEXT NOT NULL DEFAULT 'all',   -- 'all'; reserved: 'projects:<a>,<b>'
+  created_at   TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  created_by   TEXT,
+  last_seen_at TEXT,                          -- written at most every 5 minutes
+  revoked_at   TEXT,
+  revoked_by   TEXT
+);
 CREATE TABLE IF NOT EXISTS review_slide (
   review_id  INTEGER NOT NULL REFERENCES review(id) ON DELETE CASCADE,
   position   INTEGER NOT NULL,
@@ -829,8 +857,8 @@ CREATE TABLE IF NOT EXISTS review_access (
 CREATE TABLE IF NOT EXISTS feedback (
   id               INTEGER PRIMARY KEY,
   review_id        INTEGER REFERENCES review(id) ON DELETE SET NULL,
-  exhibit_id       INTEGER NOT NULL REFERENCES exhibit(id) ON DELETE CASCADE,
-  version          INTEGER NOT NULL,           -- version the feedback refers to
+  exhibit_id       INTEGER REFERENCES exhibit(id) ON DELETE CASCADE,   -- NULL only for a note on the whole set (scope 'set', 0.3.6)
+  version          INTEGER NOT NULL,           -- version the feedback refers to (set notes: 0)
   source           TEXT NOT NULL CHECK (source IN ('person','ai','owner')),
   reviewer_id      INTEGER REFERENCES reviewer(id),
   kind             TEXT NOT NULL DEFAULT 'comment' CHECK (kind IN ('comment','shape','check')),
@@ -844,7 +872,7 @@ CREATE TABLE IF NOT EXISTS feedback (
   shape            TEXT,                       -- JSON: drawing on the slide (relative coordinates)
   external_id      TEXT UNIQUE,
   status           TEXT NOT NULL DEFAULT 'open'
-                   CHECK (status IN ('open','in_progress','incorporated','answered','rejected','decision')),
+                   CHECK (status IN ('open','in_progress','incorporated','answered','rejected','decision','withdrawn')),
   claimed_by       TEXT,
   claimed_at       TEXT,
   resolution       TEXT,
@@ -853,7 +881,9 @@ CREATE TABLE IF NOT EXISTS feedback (
   resolved_at      TEXT,
   instruction      TEXT,
   remote_state     TEXT,                       -- review app: status|answer|version last pushed (NULL = not in the app)
-  created_at       TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  created_at       TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  scope            TEXT NOT NULL DEFAULT 'slide' CHECK (scope IN ('slide','set')),   -- 0.3.6: note on one slide or the whole set
+  CHECK (exhibit_id IS NOT NULL OR (scope = 'set' AND review_id IS NOT NULL))
 );
 CREATE INDEX IF NOT EXISTS ix_feedback_exhibit ON feedback(exhibit_id, status);
 CREATE INDEX IF NOT EXISTS ix_feedback_status ON feedback(status);

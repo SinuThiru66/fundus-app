@@ -19,6 +19,7 @@ evicted input are untouched (their own files stay); lineage marks the input as "
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -422,19 +423,54 @@ def _unzip(p: Path, dst: Path) -> list[Path]:
     return out
 
 
-def default_fetch(recipe: dict, staging: Path, log=print) -> list[Path]:
-    """Run the recipe into `staging`: the command (env FUNDUS_REHYDRATE_DIR = staging, cwd staging), else the script
-    (a .py/.sh path or a shell line, same env), else the download URLs (direct file links among the source URLs).
-    Zips are unpacked next to themselves. Returns every file in staging plus original source paths that exist again."""
-    env = {**os.environ, "FUNDUS_REHYDRATE_DIR": str(staging)}
-    cmd = recipe.get("command")
-    script = recipe.get("script")
+def recipe_command(recipe: dict) -> str | None:
+    """The shell line a recipe would run (command, else script), or None when it only downloads URLs."""
+    cmd = (recipe.get("command") or "").strip() or None
+    script = (recipe.get("script") or "").strip() or None
     if not cmd and script:
         sp = Path(os.path.expanduser(script.split()[0]))
         if sp.is_file():
             cmd = (f"{sys.executable} {script}" if sp.suffix == ".py" else f"bash {script}") + ' "$FUNDUS_REHYDRATE_DIR"'
         elif not FILE_URL.search(script):
             cmd = script
+    return cmd
+
+
+def _approval_key(did: int) -> str:
+    return f"recipe-approved:{did}"
+
+
+def command_approved(store: Store, did: int, recipe: dict) -> bool:
+    """Security review 6.12.2026: recipe commands and scripts can be edited over the portal and MCP, so they only run
+    once approved in a terminal (`fundus datasets approve-recipe REF`) – the approval is the sha256 of the exact line."""
+    cmd = recipe_command(recipe)
+    if not cmd:
+        return True
+    r = store.db.execute("SELECT value FROM meta WHERE key = ?", (_approval_key(did),)).fetchone()
+    return bool(r) and r[0] == hashlib.sha256(cmd.encode()).hexdigest()
+
+
+def approve_command(store: Store, ref) -> dict:
+    """Record the current recipe command of a dataset as approved (CLI only)."""
+    d = _ds()._row(store, ref)
+    cmd = recipe_command(recipe_of(store, d))
+    if not cmd:
+        return {"dataset": f"dataset:{d['id']}", "command": None, "approved": True, "note": "no command – downloads only"}
+    store.db.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                     (_approval_key(d["id"]), hashlib.sha256(cmd.encode()).hexdigest()))
+    store.db.commit()
+    return {"dataset": f"dataset:{d['id']}", "command": cmd, "approved": True}
+
+
+def default_fetch(recipe: dict, staging: Path, log=print) -> list[Path]:
+    """Run the recipe into `staging`: the command (env FUNDUS_REHYDRATE_DIR = staging, cwd staging), else the script
+    (a .py/.sh path or a shell line, same env), else the download URLs (direct file links among the source URLs).
+    Zips are unpacked next to themselves. Returns every file in staging plus original source paths that exist again."""
+    env = {**os.environ, "FUNDUS_REHYDRATE_DIR": str(staging)}
+    cmd = recipe_command(recipe)
+    if cmd and not recipe.get("_approved"):
+        raise RuntimeError("Der Befehl des Rezepts ist nicht freigegeben. Im Terminal prüfen und freigeben: "
+                           "fundus datasets approve-recipe <REF>")
     if cmd:
         log(f"command: {cmd}")
         p = subprocess.run(["bash", "-lc", cmd], cwd=staging, env=env, timeout=REHYDRATE_TIMEOUT, capture_output=True, text=True)
@@ -491,6 +527,7 @@ def rehydrate(store: Store, ref, fetcher=None, actor: str = "cli", log=None) -> 
                                                     "LIMIT 1", (d["id"],)).fetchone():
         raise ValueError(f"dataset:{d['id']} ist nicht ausgelagert – nichts anzufordern")
     rec = recipe_of(store, d)
+    rec["_approved"] = command_approved(store, d["id"], rec)
     exp = (rec.get("expected") or {})
     expected = exp.get("files") or []
     started = _now()

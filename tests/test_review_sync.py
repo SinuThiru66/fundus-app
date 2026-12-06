@@ -1,6 +1,7 @@
 """Review sync Spark ⇄ Firebase with an in-memory Firestore/Storage: publish, links, pull of reviewers' contributions,
 answers back, Gemini findings, re-invite, close and expiry; plus the Firestore value encoding."""
 import hashlib
+import json
 from datetime import datetime, timezone
 
 from fundus import firebase as fb
@@ -133,6 +134,46 @@ def test_publish_pull_answer_revoke_close(store, projects_root):
     assert rs.cycle(store, fc)["unpublished"] == []
 
 
+def test_malformed_items_never_block_sync_or_revocation(store, projects_root):
+    """Security review Dec 2026 (probe test_probe_poison): a check whose target is no map, or any other malformed item, was
+    able to stop the pull of the whole review – and with it the revocation of that reviewer's link. Now such items are
+    rejected one by one, the good ones still arrive, and revocations go out before the pull."""
+    doc, obs, e1, e2 = setup(store, projects_root)
+    r = rv.create(store, "acme-dealerships", slides=[e1, e2], people=["Keller, Anna"])
+    fc = Fake()
+    rs.cycle(store, fc)
+    rid = str(r["id"])
+    anna = rv.get(store, r["id"])["reviewers"][0]
+    h = hashlib.sha256(anna["link"].rsplit("/", 1)[1].encode()).hexdigest()
+    me = {"author": str(anna["id"]), "authorName": "Anna Keller"}
+    fc.add_item(rid, "p1", slide=1, exhibit=e1, version=1, kind="check", text="", verdict="ok", target="x", **me)
+    fc.add_item(rid, "p2", slide=1, exhibit=e1, version=1, kind="check", text="", verdict="ok", target=["document", str(doc)], **me)
+    fc.add_item(rid, "p3", slide=1, exhibit=e1, version=1, kind="check", text="", verdict="ok", target={"kind": {"a": 1}, "id": "1"}, **me)
+    fc.add_item(rid, "p4", slide=1, exhibit=e1, version=1, kind="comment", text={"not": "text"}, **me)
+    fc.add_item(rid, "g2", slide=1, exhibit=e1, version=1, kind="comment", text="mit kaputter Notiz", note={"x": 1}, **me)
+    fc.add_item(rid, "g1", slide=1, exhibit=e1, version=1, kind="comment", text="Gültiger Punkt", **me)
+    out = rs.cycle(store, fc)
+    assert not out["errors"] and out["pulled"] == 2
+    items = {k.rsplit("/", 1)[1]: v for k, v in fc.docs.items() if "/items/" in k}
+    assert all(items[k]["synced"] and items[k]["status"] == "rejected" for k in ("p1", "p2", "p3", "p4"))
+    assert items["g1"]["synced"] and items["g1"]["fundusId"].startswith("F-") and items["g2"]["fundusId"].startswith("F-")
+    # junk in the progress document is skipped, not fatal
+    fc.docs[f"reviews/{rid}/progress/{anna['id']}"] = {"slides": [{"x": 1}, None, "zwei", 1]}
+    assert not rs.cycle(store, fc)["errors"]
+    # the revocation reaches Firebase even if an item cannot be handled at all (pull raises)
+    rv.revoke(store, r["id"], "Keller, Anna")
+    orig = rs.pull
+
+    def broken(*a, **k):
+        raise RuntimeError("kaputt")
+    rs.pull = broken
+    try:
+        out = rs.cycle(store, fc)
+    finally:
+        rs.pull = orig
+    assert out["errors"] and fc.docs[f"access/{h}"]["active"] is False
+
+
 def test_gemini_first_then_publish_with_findings(store, projects_root):
     doc, obs, e1, e2 = setup(store, projects_root)
     r = rv.create(store, "acme-dealerships", slides=[e1], people=["Keller, Anna"], gemini=True)
@@ -222,6 +263,44 @@ def test_drawings_pass_through(store, projects_root):
     assert rs.cycle(store, fc)["pulled"] == 3
     got = {i["text"][0]: i["shape"] for s in rv.inbox(store, review=r["id"])["slides"] for i in s["items"]}
     assert got == shapes
+
+
+def test_kit_shapes_pass_through(store, projects_root):
+    """0.3.6 review-kit: a multi-stroke pen (each stroke one string in Firestore) and a text pin land in feedback.shape in
+    the review-kit form; the weight 'suggestion' comes along; junk strokes are dropped, a pen without strokes becomes a comment."""
+    doc, obs, e1, e2 = setup(store, projects_root)
+    r = rv.create(store, "acme-dealerships", slides=[e1], people=["Keller, Anna"])
+    fc = Fake()
+    rs.cycle(store, fc)
+    anna = str(rv.get(store, r["id"])["reviewers"][0]["id"])
+    wire = {"p": {"tool": "pen", "strokes": ["0.1,0.2,0.15,0.25,0.2,0.3", "0.5,0.5,0.6,0.6", "x,1", "0.7"]},
+            "t": {"tool": "text", "x": 0.3, "y": 0.4},
+            "q": {"tool": "pen", "strokes": ["nan,0.2"]}}
+    for k, sh in wire.items():
+        fc.add_item(r["id"], k, slide=1, exhibit=e1, version=1, kind="shape", text=f"{k} note", author=anna, authorName="Anna Keller",
+                    shape=sh, **({"weight": "suggestion"} if k == "t" else {}))
+    assert rs.cycle(store, fc)["pulled"] == 3
+    got = {i["text"][0]: i for s in rv.inbox(store, review=r["id"])["slides"] for i in s["items"]}
+    assert got["p"]["shape"] == {"tool": "pen", "strokes": [[0.1, 0.2, 0.15, 0.25, 0.2, 0.3], [0.5, 0.5, 0.6, 0.6]]}
+    assert got["t"]["shape"] == {"tool": "text", "x": 0.3, "y": 0.4} and got["t"]["weight"] == "suggestion"
+    assert got["p"]["weight"] == "error"
+    assert got["q"]["kind"] == "comment" and not got["q"].get("shape")
+    stored = store.db.execute("SELECT shape FROM feedback WHERE external_id = ?", (f"fs:{r['id']}:p",)).fetchone()[0]
+    assert json.loads(stored)["strokes"][1] == [0.5, 0.5, 0.6, 0.6]
+
+
+def test_shape_wire_codec():
+    pen = {"tool": "pen", "strokes": [[0.1, 0.2, 1.0, 0.0], [0.333, 0.5]]}
+    w = rs.shape_to_wire(pen)
+    assert w == {"tool": "pen", "strokes": ["0.1,0.2,1,0", "0.333,0.5"]}
+    assert rs.shape_from_wire(w) == pen
+    assert rs.shape_from_wire({"tool": "pen", "strokes": [[2, -1, 0.12345, 0.5]]}) == {"tool": "pen", "strokes": [[1.0, 0.0, 0.123, 0.5]]}
+    many = {"tool": "pen", "strokes": [",".join(["0.5"] * 300)] * 30}
+    out = rs.shape_from_wire(many)
+    assert len(out["strokes"]) <= rs.MAX_STROKES and sum(len(x) for x in out["strokes"]) <= rs.MAX_COORDS
+    rect = {"tool": "rect", "x": 0.1, "y": 0.1, "w": 0.2, "h": 0.1}
+    assert rs.shape_from_wire(rect) is rect and rs.shape_to_wire(rect) is rect
+    assert rs.shape_from_wire({"tool": "pen", "pts": [0.1, 0.2, 0.3, 0.4]}) == {"tool": "pen", "pts": [0.1, 0.2, 0.3, 0.4]}
 
 
 def test_pull_number_and_genuine_checks(store, projects_root):

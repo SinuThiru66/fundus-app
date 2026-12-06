@@ -1,27 +1,72 @@
 /**
  * Befehlspalette ⌘K (0.3): ein Dialog (640 px) für alles, was man im Portal sucht.
- * Gruppen: Projekte & Foliensätze (aus GET /api/exhibits, im Browser gefiltert), Folien (GET /api/slide-search),
+ * Gruppen: Aktionen (0.3.6: „Selbst-Review fortsetzen: ‹Umfang›“ für offene Selbst-Reviews, „Selbst-Review: ‹Foliensatz›“ zum
+ * Starten), Projekte & Foliensätze (aus GET /api/exhibits, im Browser gefiltert), Folien (GET /api/slide-search),
  * Belege (GET /api/evidence), Datensätze (GET /api/datasets?q=). Präfixe: „p:“ nur Projekte, „f:“ nur Folien, „b:“ nur
  * Belege, „d:“ nur Datensätze; „#123“ öffnet Folie 123, „dataset:21“ den Datensatz, „observation:12“ (quote:, fact: …)
  * den Beleg. ↑/↓ wählen, Enter öffnet, Esc schliesst; „Alle Treffer ›“ öffnet die volle Ansicht mit der Suche.
+ * Hilfe (0.3.6): „Was ist neu?“ öffnet die Tour der laufenden Version (lib/whatsnew.js).
  * Bindung: ⌘K immer, Strg+K ausserhalb von Eingabefeldern. window.fundusPalette() öffnet sie (Suchfeld der Seitenleiste).
  */
 import { el } from './dom.js';
 import { openViewer } from '../views/viewer.js';
+import { openSelfReviews, continueHref, describe, startSelfReview } from '../views/selbstreview-start.js';
+import { openWhatsNew } from './whatsnew.js';
 
 const arr = (v) => (Array.isArray(v) ? v : []);
 const N = 5;
 const KIND = { observation: 'Zahl', fact: 'Fakt', quote: 'Zitat', study: 'Studie', practice: 'Praxis', forecast: 'Prognose' };
 const PREFIX = { p: 'projects', f: 'slides', b: 'evidence', d: 'datasets' };
 const GROUPS = [
+  { id: 'actions', title: 'Aktionen' },
   { id: 'projects', title: 'Projekte & Foliensätze' },
   { id: 'slides', title: 'Folien', all: (q) => `#suche?q=${encodeURIComponent(q)}` },
   { id: 'evidence', title: 'Belege', all: (q) => `#belege?q=${encodeURIComponent(q)}` },
   { id: 'datasets', title: 'Datensätze', all: (q) => `#daten?q=${encodeURIComponent(q)}` },
+  { id: 'help', title: 'Hilfe' },
 ];
 const nf = new Intl.NumberFormat('de-CH', { maximumFractionDigits: 2 });
 
 let overview = null;      // {at, data} – Projekte und Foliensätze
+let selfOpen = null;      // {at, data} – offene Selbst-Reviews (GET /api/reviews)
+async function openReviews() {
+  if (selfOpen && Date.now() - selfOpen.at < 30000) return selfOpen.data;
+  const data = await openSelfReviews().catch(() => []);
+  selfOpen = { at: Date.now(), data };
+  return data;
+}
+/** Aktionen: offene Selbst-Reviews fortsetzen (immer, passend zur Eingabe gefiltert) und Foliensätze per Selbst-Review starten. */
+export function matchActions(open, data, q) {
+  const words = String(q ?? '').toLowerCase().split(/\s+/).filter(Boolean);
+  const hit = (t) => words.every((w) => t.toLowerCase().includes(w) || 'selbst-review'.includes(w));
+  const names = new Map(arr(data?.projects).map((p) => [p.project, p.title || p.project]));
+  const out = [];
+  for (const r of arr(open)) {
+    const label = `Selbst-Review fortsetzen: ${r.scope_label ?? r.title}`;
+    if (!hit(`${label} ${names.get(r.project) ?? r.project}`)) continue;
+    const d = describe(r);
+    out.push({ tag: 'Aktion', title: label, meta: `${names.get(r.project) ?? r.project} · ${d.at} · ${d.sub}`, href: continueHref(r) });
+  }
+  if (words.length) {
+    for (const p of arr(data?.projects)) {
+      for (const s of arr(p.sets)) {
+        const label = `Selbst-Review: ${s.title || s.slug}`;
+        if (!hit(`${label} ${p.title || p.project}`) || out.some((o) => o.title.endsWith(`: ${s.title || s.slug}`))) continue;
+        out.push({ tag: 'Aktion', title: label, meta: `${p.title || p.project} · ${s.exhibits ?? 0} Folien · starten`,
+          action: () => startSelfReview({ project: p.project, set: s.id }).catch((e) => window.alert?.(`Selbst-Review: ${e.message}`)) });
+      }
+    }
+  }
+  return out;
+}
+/** Hilfe (0.3.6): „Was ist neu?“ öffnet die Tour der laufenden Version wieder – bei leerer Eingabe und passenden Wörtern. */
+export function matchHelp(q) {
+  const words = String(q ?? '').toLowerCase().split(/\s+/).filter(Boolean);
+  const keys = 'was ist neu? neuerungen tour hilfe what\'s new whats new update version';
+  if (!words.every((w) => keys.includes(w))) return [];
+  return [{ tag: 'Hilfe', title: 'Was ist neu?', meta: 'Kurze Tour durch die Neuerungen dieser Version',
+    action: () => openWhatsNew().then((ok) => { if (!ok) window.alert?.('Für diese Version gibt es keine Tour.'); }) }];
+}
 async function projects() {
   if (overview && Date.now() - overview.at < 60000) return overview.data;
   const r = await fetch('/api/exhibits', { cache: 'no-store' });
@@ -149,6 +194,10 @@ export function open(initial = '') {
     const want = (g) => !only || only === g;
     const set = (g, v) => { if (seq === state.seq) { state.groups[g] = v; draw(); } };
     if (want('projects')) projects().then((d) => set('projects', { items: matchProjects(d, q).slice(0, only ? 20 : N) })).catch(() => {});
+    if (!only || only === 'projects') {
+      Promise.all([openReviews(), projects()]).then(([open, d]) => set('actions', { items: matchActions(open, d, q).slice(0, N) })).catch(() => {});
+    }
+    if (!only) state.groups.help = { items: matchHelp(q) };
     if (q.length < 2) { draw(); return; }
     const lim = only ? 20 : N;
     for (const g of ['slides', 'evidence', 'datasets']) if (want(g)) state.groups[g] = { loading: true, items: [] };
@@ -158,7 +207,8 @@ export function open(initial = '') {
         const slides = arr(r.slides);
         set('slides', { total: r.count, items: slides.map((s, i) => ({ title: s.title || s.ref, meta: `${s.project}${s.set_title ? ` · ${s.set_title}` : ''}${s.year ? ` · ${s.year}` : ''}`,
           thumb: s.preview_url ?? null, right: s.label ?? null,
-          action: () => openViewer(slides.map((x) => ({ png: x.png_url ?? x.preview_url, preview: x.preview_url, title: x.title, sub: x.ref, href: `#folien?p=${encodeURIComponent(x.project)}` })), i) })) });
+          action: () => openViewer(slides.map((x) => ({ png: x.png_url ?? x.preview_url, preview: x.preview_url, title: x.title, sub: x.ref, href: `#folien?p=${encodeURIComponent(x.project)}`,
+            selfReview: x.id && x.project ? () => startSelfReview({ project: x.project, slides: [x.id], at: x.id }).catch((e) => window.alert?.(`Selbst-Review: ${e.message}`)) : null })), i) })) });
       }).catch((e) => { if (e.name !== 'AbortError') set('slides', { error: 'nicht erreichbar', items: [] }); });
     }
     if (want('evidence')) {
@@ -182,7 +232,7 @@ export function open(initial = '') {
         try {
           const s = await getJSON(`/api/exhibits/${j.id}`);
           openViewer([{ png: s.urls?.png ?? s.urls?.preview, preview: s.urls?.preview, title: s.title, sub: `#${s.id} · ${s.project}/${s.slug}`,
-            href: `#folien?p=${encodeURIComponent(s.project)}` }]);
+            href: `#folien?p=${encodeURIComponent(s.project)}`, selfReview: () => startSelfReview({ project: s.project, slides: [s.id], at: s.id }).catch((e) => window.alert?.(`Selbst-Review: ${e.message}`)) }]);
         } catch (e) { window.alert?.(`Folie #${j.id}: ${e.message}`); }
       } };
     }

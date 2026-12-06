@@ -93,13 +93,51 @@ def test_binding_and_fingerprint_v2():
     assert len(a["fingerprint_pq"].split()) == 6 and a["fingerprint_pq"] != a["fingerprint"]
 
 
-def test_pq_seeds_wrapped_under_classic_key():
+def test_pq_seeds_wrapped_under_password_key():
+    """Format 2 (finding M3): the PQ seeds are wrapped under the password-derived wrap_key, uid bound as AD – the X25519
+    secret key alone no longer opens them."""
+    import secrets as _s
     a = _ident()
-    blob = pq.wrap_pq(a)
-    back = pq.unwrap_pq(blob, a["box_sk"])
+    wk = _s.token_bytes(32)
+    blob = pq.wrap_pq_pw(a, wk, "U1")
+    assert blob.startswith("v2:") and a["kem_sk"] not in blob
+    back = pq.unwrap_pq_pw(blob, wk, "U1")
+    assert back["kem_pk"] == a["kem_pk"] and back["dsa_pk"] == a["dsa_pk"] and "kem_sk_prev" not in back
+    with pytest.raises(cc.CryptoError):
+        pq.unwrap_pq_pw(blob, _s.token_bytes(32), "U1")                  # wrong password key
+    with pytest.raises(cc.CryptoError):
+        pq.unwrap_pq_pw(blob, wk, "U2")                                  # copied to another account
+    with pytest.raises(cc.CryptoError):
+        pq.unwrap_pq_pw(pq.legacy_wrap_pq(a), wk, "U1")                  # format 1 is not accepted as format 2
+    # the format-1 key (HKDF of box_sk) does not open format 2
+    with pytest.raises(cc.CryptoError):
+        pq.unwrap_pq_pw(blob, pq._legacy_wrap_key(a["box_sk"]), "U1")
+    # older ML-KEM secrets travel along, capped, never the current one; the blob stays within the rules' 1500 chars
+    prev = [pq.new_pq_keys()["kem_sk"] for _ in range(6)]
+    blob2 = pq.wrap_pq_pw({**a, "kem_sk_prev": [a["kem_sk"]] + prev}, wk, "U1")
+    assert pq.unwrap_pq_pw(blob2, wk, "U1")["kem_sk_prev"] == prev[:pq.MAX_PREV_KEM] and len(blob2) <= 1500
+
+
+def test_legacy_format1_still_readable():
+    a = _ident()
+    back = pq.legacy_unwrap_pq(pq.legacy_wrap_pq(a), a["box_sk"])
     assert back["kem_pk"] == a["kem_pk"] and back["dsa_pk"] == a["dsa_pk"]
     with pytest.raises(cc.CryptoError):
-        pq.unwrap_pq(blob, cc.new_identity(pq=False)["box_sk"])
+        pq.legacy_unwrap_pq(pq.legacy_wrap_pq(a), cc.new_identity(pq=False)["box_sk"])
+
+
+def test_open_sealed_with_previous_kem_key():
+    """After a rotation, a seal made to the old ML-KEM key opens with kem_sk_prev; without it, it does not."""
+    b = _ident("B")
+    sealed = pq.seal(b"k" * 32, b, b"ctx")
+    rotated = {**cc.add_pq(b), "uid": "B"}
+    with pytest.raises(cc.CryptoError):
+        pq.open_sealed(sealed, rotated, b"ctx")
+    rotated["kem_sk_prev"] = [pq.new_pq_keys()["kem_sk"], b["kem_sk"]]
+    assert pq.open_sealed(sealed, rotated, b"ctx") == b"k" * 32
+    assert pq.open_sealed(pq.seal(b"n" * 32, rotated, b"ctx"), rotated, b"ctx") == b"n" * 32
+    with pytest.raises(cc.CryptoError):
+        pq.open_sealed(sealed, rotated, b"other")                        # context still binds
 
 
 def _pub(i):

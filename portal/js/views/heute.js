@@ -5,12 +5,14 @@
  *    die nächste Session (POST /api/feedback {id, action: 'reopen', instruction}). Tasten J/K wählen, A übernimmt.
  * 2. Was haben die Agenten gemacht? Änderungsprotokoll der letzten 24 h je Akteur (GET /api/today).
  * 3. Was braucht Aufmerksamkeit? Folien in Decks seit Prüfung geändert, alte offene Prüfpunkte, fällige Ausgaben.
+ * 0.3.6: Karte „Offenes Selbst-Review“ (GET /api/reviews: mode 'self', status 'open') mit „Fortsetzen“.
  * Neue Installationen sehen zuerst „Erste Schritte“ (setup.js), solange etwas fehlt.
  */
 import { el, emptyNote, badge } from '../lib/dom.js';
 import * as fmt from '../lib/fmt.js';
 import { setupCard } from './setup.js';
 import { vorname, fpMono } from './team-ui.js';
+import { openSelfReviews, continueHref, describe } from './selbstreview-start.js';
 
 const arr = (v) => (Array.isArray(v) ? v : []);
 async function api(path, body) {
@@ -54,9 +56,11 @@ export function render(root, ctx) {
   const head = el('div.hd-head');
   const setup = el('div');
   const invBox = el('div.hd-invites');
+  const selfBox = el('div.hd-self');
   const grid = el('div.hd-grid');
   const att = el('div');
-  root.append(head, setup, invBox, grid, att);
+  let selfOpen = [];
+  root.append(head, setup, invBox, selfBox, grid, att);
   setupCard(setup, ctx);
 
   async function load() {
@@ -67,6 +71,7 @@ export function render(root, ctx) {
       grid.replaceChildren(el('div.alert.alert--error', `„Heute“ nicht ladbar: ${e.message}`));
     }
     try { await loadTeam(); } catch { /* Team-Bereich bleibt leer */ }
+    try { selfOpen = await openSelfReviews(); } catch { selfOpen = []; }
     if (!alive) return;
     if (!data) {
       invBox.replaceChildren(invitations.length ? [invitationsPanel()] : []);
@@ -106,8 +111,21 @@ export function render(root, ctx) {
       h.reviews_running ? ` · ${fmt.int(h.reviews_running)} Gemini-Prüfung läuft` : '',
       h.loops_waiting ? ` · ${fmt.int(h.loops_waiting)} Prüfschleife wartet` : ''));
     invBox.replaceChildren(invitations.length ? [invitationsPanel()] : []);
+    selfBox.replaceChildren(...(selfOpen.length ? [selfPanel()] : []));
     grid.replaceChildren(decisionsPanel(), activityPanel());
     att.replaceChildren(attentionBar());
+  }
+  /** Offene Selbst-Reviews: wo Falk stehen geblieben ist, mit „Fortsetzen“. */
+  function selfPanel() {
+    return el('section.hd-panel.hd-selfrev', { 'data-tour': 'heute-selfrev' },
+      el('div.hd-panel__head', el('h2', selfOpen.length === 1 ? 'Offenes Selbst-Review' : `${selfOpen.length} offene Selbst-Reviews`),
+        el('span.hd-meta', 'Notizen sind für Sessions schon sichtbar')),
+      el('div.hd-selfrev__list', selfOpen.slice(0, 4).map((r) => {
+        const d = describe(r);
+        return el('div.hd-selfrev__row',
+          el('div.hd-selfrev__main', el('strong', r.scope_label ?? r.title), el('div.hd-meta', `${r.project} · ${d.at} · ${d.sub}`)),
+          el('a.btn.btn--small.btn--primary', { href: continueHref(r) }, 'Fortsetzen'));
+      })));
   }
   function invitationsPanel() {
     return el('section.hd-panel.hd-panel--invites', { 'aria-label': 'Team-Einladungen' },

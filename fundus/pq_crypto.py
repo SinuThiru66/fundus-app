@@ -13,8 +13,13 @@ The symmetric parts (XChaCha20-Poly1305, 256-bit keys, HKDF-SHA256, Argon2id) ar
   when BOTH verify.
 - PQ binding: the new public keys are signed with the account's existing Ed25519 key, so contacts whose classic
   fingerprint was compared take them over without a new comparison.
-- PQ secret storage: the PQ seeds are wrapped with a key derived from the X25519 secret key, so they are recoverable
-  exactly when the classic keys are (password or recovery code) – no change to the recovery flow.
+- PQ secret storage (format 2, 0.3.7.2): the PQ seeds are wrapped with XChaCha20-Poly1305 under a subkey of the
+  password-derived wrap_key (HKDF info "fundus-cloud pq wrap v2"), the account uid bound as associated data; stored as
+  cloud_users.wrapped_pq_pw = "v2:" + base64(nonce ‖ ciphertext). Previous ML-KEM secrets (after a rotation) travel in the
+  same blob as kem_sk_prev, so seals made to an older ML-KEM key (team epoch keys, packages in flight) still open.
+  Format 1 (0.3.5–0.3.7.1, field wrapped_pq) wrapped the seeds under a key derived from the X25519 secret key – a quantum
+  attacker who recovers that scalar from the public box_pk would have unwrapped the PQ seeds too, so the hybrid scheme
+  collapsed to the classic one (security finding M3). Format 1 is only read (to rotate away from it), never written.
 """
 from __future__ import annotations
 
@@ -74,21 +79,77 @@ def fingerprint2(box_pk: str, sign_pk: str, kem_pk: str, dsa_pk: str) -> str:
     return " ".join(w[b] for b in h[:6])
 
 
-def _pq_wrap_key(box_sk: str) -> bytes:
+# ---------------------------------------------------------------- PQ secret storage
+PQ_WRAP_PREFIX = "v2:"
+_PQ_WRAP_LABEL = b"fundus-pq-v2"
+MAX_PREV_KEM = 4               # older ML-KEM secrets kept for opening old seals (rotations are rare)
+
+
+def _pq_wrap_key_v2(wrap_key: bytes) -> bytes:
+    if not isinstance(wrap_key, (bytes, bytearray)) or len(wrap_key) != 32:
+        raise ValueError("wrap_key: 32 Bytes erwartet")
+    return hkdf(bytes(wrap_key), b"fundus-cloud pq wrap v2")
+
+
+def _pq_wrap_ad(uid: str) -> bytes:
+    return _lp(_PQ_WRAP_LABEL) + _lp((uid or "").encode())
+
+
+def prev_kem(ident: dict) -> list[str]:
+    """The older ML-KEM secrets of an identity (newest first, at most MAX_PREV_KEM, never the current one)."""
+    cur = ident.get("kem_sk")
+    out = []
+    for k in ident.get("kem_sk_prev") or []:
+        if isinstance(k, str) and k and k != cur and k not in out:
+            out.append(k)
+    return out[:MAX_PREV_KEM]
+
+
+def wrap_pq_pw(ident: dict, wrap_key: bytes, uid: str) -> str:
+    """Format 2: the PQ seeds (+ older ML-KEM secrets) under a subkey of the password-derived wrap_key, uid as AD."""
+    d = {"kem_sk": ident["kem_sk"], "dsa_seed": ident["dsa_seed"]}
+    if prev_kem(ident):
+        d["kem_sk_prev"] = prev_kem(ident)
+    nonce = secrets.token_bytes(24)
+    ct = sb.crypto_aead_xchacha20poly1305_ietf_encrypt(_canon(d), _pq_wrap_ad(uid), nonce, _pq_wrap_key_v2(wrap_key))
+    return PQ_WRAP_PREFIX + b64(nonce + ct)
+
+
+def unwrap_pq_pw(blob: str, wrap_key: bytes, uid: str) -> dict:
+    """{kem_sk, kem_pk, dsa_seed, dsa_pk[, kem_sk_prev]} from wrap_pq_pw output. Wrong password/uid → CryptoError."""
+    try:
+        if not isinstance(blob, str) or not blob.startswith(PQ_WRAP_PREFIX):
+            raise CryptoError("unbekanntes Format der quantensicheren Schlüssel")
+        raw = unb64(blob[len(PQ_WRAP_PREFIX):])
+        if len(raw) < 24 + 16:
+            raise CryptoError("quantensichere Schlüssel beschädigt")
+        d = json.loads(sb.crypto_aead_xchacha20poly1305_ietf_decrypt(raw[24:], _pq_wrap_ad(uid), raw[:24],
+                                                                     _pq_wrap_key_v2(wrap_key)))
+        out = {"kem_sk": d["kem_sk"], "dsa_seed": d["dsa_seed"], **pq_public_from_secret(d["kem_sk"], d["dsa_seed"])}
+        if d.get("kem_sk_prev"):
+            out["kem_sk_prev"] = [k for k in d["kem_sk_prev"] if isinstance(k, str)][:MAX_PREV_KEM]
+        return out
+    except CryptoError:
+        raise
+    except Exception as e:                      # noqa: BLE001 – libsodium/JSON/key parsing raise various types
+        raise CryptoError("quantensichere Schlüssel lassen sich nicht entschlüsseln (falsches Passwort?)") from e
+
+
+def _legacy_wrap_key(box_sk: str) -> bytes:
     return hkdf(unb64(box_sk), b"fundus-cloud pq wrap v1")
 
 
-def wrap_pq(ident: dict) -> str:
-    """The PQ seeds encrypted with a key derived from the X25519 secret key (secretbox), base64."""
+def legacy_wrap_pq(ident: dict) -> str:
+    """Format 1 (0.3.5–0.3.7.1, insecure, see module doc). Only for tests that simulate an old account – never written."""
     blob = _canon({"kem_sk": ident["kem_sk"], "dsa_seed": ident["dsa_seed"]})
-    return b64(bytes(SecretBox(_pq_wrap_key(ident["box_sk"])).encrypt(blob)))
+    return b64(bytes(SecretBox(_legacy_wrap_key(ident["box_sk"])).encrypt(blob)))
 
 
-def unwrap_pq(blob: str, box_sk: str) -> dict:
-    """{kem_sk, kem_pk, dsa_seed, dsa_pk} from wrap_pq output."""
+def legacy_unwrap_pq(blob: str, box_sk: str) -> dict:
+    """{kem_sk, kem_pk, dsa_seed, dsa_pk} from a format-1 wrapped_pq – read once, then the keys are rotated."""
     try:
-        d = json.loads(SecretBox(_pq_wrap_key(box_sk)).decrypt(unb64(blob)))
-        return {**d, **pq_public_from_secret(d["kem_sk"], d["dsa_seed"])}
+        d = json.loads(SecretBox(_legacy_wrap_key(box_sk)).decrypt(unb64(blob)))
+        return {"kem_sk": d["kem_sk"], "dsa_seed": d["dsa_seed"], **pq_public_from_secret(d["kem_sk"], d["dsa_seed"])}
     except (NaclCryptoError, ValueError, KeyError) as e:
         raise CryptoError("quantensichere Schlüssel lassen sich nicht entschlüsseln") from e
 
@@ -142,12 +203,25 @@ def _seal_key(x_ss, k_ss, context, epk, ct, rx, rk) -> bytes:
 
 
 def open_sealed(sealed: dict, ident: dict, context: bytes) -> bytes:
-    """Open a hybrid seal with the own identity (box_sk, kem_sk). Raises CryptoError on any mismatch."""
+    """Open a hybrid seal with the own identity (box_sk, kem_sk). Raises CryptoError on any mismatch.
+    After a PQ key rotation, seals made to an older ML-KEM key (team epoch keys sealed before, packages in flight, senders
+    with a stale contact row) are opened with the older secrets in ident['kem_sk_prev'] – the transcript binds the ML-KEM
+    public key, so a wrong key always fails the AEAD and the next one is tried."""
+    if not isinstance(sealed, dict) or sealed.get("v") != SEAL_VERSION or sealed.get("alg") != KEM_ALG:
+        raise CryptoError("unbekanntes oder herabgestuftes Siegel-Format")
+    err = None
+    for kem_sk in [ident.get("kem_sk")] + prev_kem(ident):
+        try:
+            return _open_with(sealed, ident["box_sk"], kem_sk, context)
+        except CryptoError as e:
+            err = err or e
+    raise err or CryptoError("Siegel ungültig")
+
+
+def _open_with(sealed: dict, box_sk: str, kem_sk: str, context: bytes) -> bytes:
     try:
-        if not isinstance(sealed, dict) or sealed.get("v") != SEAL_VERSION or sealed.get("alg") != KEM_ALG:
-            raise CryptoError("unbekanntes oder herabgestuftes Siegel-Format")
-        sk = PrivateKey(unb64(ident["box_sk"]))
-        kem = mlkem.MLKEM768PrivateKey.from_seed_bytes(unb64(ident["kem_sk"]))
+        sk = PrivateKey(unb64(box_sk))
+        kem = mlkem.MLKEM768PrivateKey.from_seed_bytes(unb64(kem_sk))
         epk, ct = unb64(sealed["epk"]), unb64(sealed["ct"])
         if len(epk) != 32 or len(ct) != 1088:
             raise CryptoError("Siegel beschädigt")
