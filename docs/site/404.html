@@ -6,24 +6,46 @@
 <title>Fundus – Page not found</title>
 <meta name="description" content="The page you asked for does not exist.">
 <link rel="icon" href="img/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="img/icon.svg">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
+<header class="site-header">
+  <div class="wrap">
+    <a class="brand" href="index.html" aria-label="Fundus – home">
+      <span class="brand-mark" aria-hidden="true">F</span>
+      <span class="brand-name">Fundus</span>
+    </a>
+    <button class="menu-btn" type="button" aria-expanded="false" aria-controls="site-nav" aria-label="Open menu">
+      <svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true" focusable="false"><path d="M3 5h14M3 10h14M3 15h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+    </button>
+    <nav class="site-nav" id="site-nav" aria-label="Main">
+      <a href="index.html#how">How it works</a>
+      <a href="index.html#evidence">Features</a>
+      <a href="index.html#cloud">Cloud</a>
+      <a href="index.html#install">Install</a>
+      <a href="support.html">Support</a>
+      <a href="https://github.com/falkue/fundus-app" class="nav-cta">GitHub</a>
+    </nav>
+  </div>
+</header>
 <main class="notfound">
   <h1>Page not found</h1>
   <p>The page you asked for does not exist or has moved.</p>
-  <p><a href="index.html">Back to the homepage</a></p>
+  <p><a href="index.html">Go to the homepage</a></p>
 </main>
 <footer class="site-footer">
   <div class="wrap">
-    <span class="credit">© 2026 Fundus contributors · MIT licence</span>
+    <span class="credit">Fundus 0.3.5 · © 2026 Fundus contributors · MIT licence</span>
     <nav aria-label="Footer">
       <a href="privacy.html">Privacy</a>
       <a href="support.html">Support</a>
       <a href="imprint.html">Imprint</a>
+      <a href="https://github.com/falkue/fundus-app/releases">Releases</a>
       <a href="https://github.com/falkue/fundus-app">Source</a>
     </nav>
   </div>
 </footer>
+<script src="menu.js" defer></script>
 </body>
 </html>

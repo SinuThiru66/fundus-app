@@ -6,6 +6,17 @@
 <title>Fundus – Every number with its source.</title>
 <meta name="description" content="Fundus is a local-first evidence and slide archive with an MCP server: figures, time series, forecasts, slides, media, datasets and a research registry – every item with its source.">
 <link rel="icon" href="img/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="img/icon.svg">
+<link rel="canonical" href="https://falkue.github.io/fundus-app/">
+<meta name="theme-color" content="#0b2a4a">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Fundus – Every number with its source">
+<meta property="og:description" content="Local-first evidence and slide archive with an MCP server for AI assistants. Open source, MIT.">
+<meta property="og:url" content="https://falkue.github.io/fundus-app/">
+<meta property="og:image" content="https://falkue.github.io/fundus-app/img/portal-slides.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="750">
+<meta name="twitter:card" content="summary_large_image">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -19,10 +30,10 @@
       <svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true" focusable="false"><path d="M3 5h14M3 10h14M3 15h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
     </button>
     <nav class="site-nav" id="site-nav" aria-label="Main">
+      <a href="#how">How it works</a>
       <a href="#evidence">Features</a>
       <a href="#cloud">Cloud</a>
       <a href="#install">Install</a>
-      <a href="privacy.html">Privacy</a>
       <a href="support.html">Support</a>
       <a href="https://github.com/falkue/fundus-app" class="nav-cta">GitHub</a>
     </nav>
@@ -33,37 +44,43 @@
   <section class="hero" id="top">
     <div class="wrap">
       <div class="hero-text">
-        <p class="eyebrow">Fundus 0.3.5 · open source · MIT</p>
+        <p class="eyebrow">Version 0.3.5 · Open source · MIT licence</p>
         <h1>Every number with its source.</h1>
-        <p class="lede">Fundus is a local-first evidence and slide archive with an MCP server, so your AI assistants look things up before they make things up.</p>
+        <p class="lede">Fundus keeps every figure, slide and dataset with its source, on your own machine. Through its MCP server, Claude Code and other AI assistants look things up before they write – and save what they find.</p>
         <div class="cta">
-          <a class="btn btn-primary" href="https://github.com/falkue/fundus-app/blob/main/INSTALL.md">Install</a>
+          <a class="btn btn-primary" href="https://github.com/falkue/fundus-app/blob/main/INSTALL.md">Install guide</a>
           <a class="btn btn-ghost" href="https://github.com/falkue/fundus-app">Source on GitHub</a>
         </div>
+        <p class="audience">For consultants, researchers and analysts who build decks with AI assistants.</p>
       </div>
       <figure class="hero-art">
-        <div class="window" aria-hidden="true">
-          <div class="window-bar"><i></i><i></i><i></i></div>
-          <div class="window-grid">
-            <div class="tile tile-amber"></div>
-            <div class="tile"></div>
-            <div class="tile tile-navy"></div>
-            <div class="tile"></div>
-            <div class="tile"></div>
-            <div class="tile tile-dash"></div>
-          </div>
-        </div>
-        <figcaption>Screenshot: slide set in the portal, with locks of a shared project (demo archive)</figcaption>
+        <a href="img/portal-slides.png"><img src="img/portal-slides.png" width="1200" height="750" alt="Fundus portal: a slide set with versions and verification stages" fetchpriority="high"></a>
+        <figcaption>Slide set in the portal, with verification stages (demo archive)</figcaption>
       </figure>
     </div>
   </section>
 
-  <section class="section" id="evidence">
+  <section class="section" id="how">
+    <div class="wrap">
+      <div class="section-head max-720">
+        <p class="eyebrow-amber">How it works</p>
+        <h2>Three steps, one archive.</h2>
+      </div>
+      <ol class="steps">
+        <li><strong>Collect</strong><span>Your assistant stores each figure with its publisher, URL and period – and finds it again next time.</span></li>
+        <li><strong>Build</strong><span>Slides are rendered from scripts and archived with every source they use.</span></li>
+        <li><strong>Verify</strong><span>People or Gemini review each slide against its sources; the stage is shown on every slide.</span></li>
+      </ol>
+      <p class="note">An MCP server is a standard plug-in that lets AI assistants use outside tools. Fundus is one.</p>
+    </div>
+  </section>
+
+  <section class="section band-ground" id="evidence">
     <div class="wrap split">
       <div class="col">
         <p class="eyebrow-amber">Evidence</p>
         <h2>Figures you can trace back.</h2>
-        <p class="lede-sm">Figures, time series, forecasts, studies, quotes, practices and facts – each stored with its publisher, URL and period. Search in your own words, in full text and by meaning. Fundus reminds you when a recurring series has a new edition due.</p>
+        <p class="lede-sm">Figures, time series, forecasts, studies, quotes, practices and facts – each stored with its publisher, URL and period. Search in your own words – full text, and by meaning with an optional embedding model. Fundus reminds you when a recurring series has a new edition due.</p>
         <ul class="bullets">
           <li>Time series that grow with every edition</li>
           <li>Forecasts checked against what actually happened</li>
@@ -71,43 +88,44 @@
         </ul>
       </div>
       <figure class="shot">
-        <img src="img/portal-evidence.png" alt="Screenshot: evidence search with sources">
-        <figcaption>Screenshot: evidence search with sources</figcaption>
+        <a href="img/portal-evidence.png"><img src="img/portal-evidence.png" width="1200" height="750" alt="Fundus portal: evidence search with sources" loading="lazy"></a>
+        <figcaption>Evidence search with sources</figcaption>
       </figure>
-    </div>
-  </section>
-
-  <section class="section band-ground">
-    <div class="wrap split">
-      <figure class="shot">
-        <img src="img/portal-slides.png" alt="Screenshot: slide with versions and verification stage" loading="lazy">
-        <figcaption>Screenshot: slide with versions and verification stage</figcaption>
-      </figure>
-      <div class="col">
-        <p class="eyebrow-amber">Slides</p>
-        <h2>Every slide remembers where its numbers came from.</h2>
-        <p class="lede-sm">Each rendered slide is archived with its versions, sources and the script that made it. Slide sets and decks keep their order. Every slide carries a verification stage – unchecked, checked, confirmed – from reviews by people or by Gemini. Final decks use checked slides only.</p>
-      </div>
     </div>
   </section>
 
   <section class="section">
     <div class="wrap">
-      <div class="col max-720">
+      <div class="section-head max-720">
+        <p class="eyebrow-amber">Slides</p>
+        <h2>Every slide remembers where its numbers came from.</h2>
+        <p class="lede-sm">Each rendered slide is archived with its versions, sources and the script that made it, so the next deck reuses it instead of starting over. Slide sets and decks keep their order. Your assistant can limit a final deck to checked slides.</p>
+      </div>
+      <ol class="stages" aria-label="Verification stages">
+        <li><b>Unchecked</b><span>New, or changed since the last review</span></li>
+        <li><b>Checked</b><span>Reviewed by a person or by Gemini; every point worked in or nothing to change</span></li>
+        <li><b>Confirmed</b><span>Checked, and an invited person went through it or confirmed its sources</span></li>
+      </ol>
+    </div>
+  </section>
+
+  <section class="section band-ground">
+    <div class="wrap">
+      <div class="section-head max-720">
         <p class="eyebrow-amber">For AI assistants</p>
         <h2>Your assistant searches first and writes back what it found.</h2>
-        <p class="lede-sm">One MCP server with 32 tools. Claude Code and other MCP clients look up evidence, slides, datasets and research before they build anything – and store new, sourced findings so the next session starts further ahead.</p>
+        <p class="lede-sm">One MCP server with up to 32 tools, depending on the modules you switch on. Claude Code and other MCP clients look up evidence, slides, datasets and research before they build anything – and store new, sourced findings so the next session starts further ahead.</p>
       </div>
       <div class="cards">
         <div class="card"><strong>Search</strong><span>Hybrid full-text and semantic search, German or English.</span></div>
         <div class="card"><strong>Add</strong><span>New figures with source, period and unit – no duplicates.</span></div>
         <div class="card"><strong>Slides</strong><span>Find existing slides and reuse their scripts.</span></div>
-        <div class="card"><strong>Review</strong><span>Feedback loops until every point is closed.</span></div>
+        <div class="card"><strong>Review</strong><span>Feedback from people or Gemini, worked in and closed point by point.</span></div>
       </div>
     </div>
   </section>
 
-  <section class="section band-ground">
+  <section class="section">
     <div class="wrap">
       <div class="feats3">
         <div class="feat"><p class="eyebrow-amber">Media</p><h3>Field photos and videos</h3><p>Described and tagged by a local model, searchable, with usage rights per item.</p></div>
@@ -117,7 +135,7 @@
     </div>
   </section>
 
-  <section class="section" id="cloud">
+  <section class="section band-ground" id="cloud">
     <div class="wrap split">
       <div class="col">
         <p class="eyebrow-amber">Fundus Cloud · new in 0.3.5</p>
@@ -130,8 +148,8 @@
         </ul>
       </div>
       <figure class="shot">
-        <img src="img/portal-team.png" alt="Screenshot: members and locks of a shared project">
-        <figcaption>Screenshot: members and locks of a shared project</figcaption>
+        <a href="img/portal-team.png"><img src="img/portal-team.png" width="1200" height="750" alt="Fundus portal: members and locks of a shared project" loading="lazy"></a>
+        <figcaption>Members and locks of a shared project</figcaption>
       </figure>
     </div>
   </section>
@@ -139,8 +157,8 @@
   <section class="band">
     <div class="wrap">
       <div class="band-item"><h3>Local first</h3><p>Your archive is a SQLite file on your own machine. Nothing leaves it unless you send it.</p></div>
-      <div class="band-item"><h3>Your models</h3><p>Local language models (vLLM, Ollama or any OpenAI-compatible server) describe and tag.</p></div>
-      <div class="band-item"><h3>Any desktop</h3><p>Runs on Linux, macOS and Windows; a portal in the browser, a CLI and the MCP server.</p></div>
+      <div class="band-item"><h3>Your models</h3><p>Optional local language models (vLLM, Ollama or any OpenAI-compatible server) describe photos and match names. No model is required.</p></div>
+      <div class="band-item"><h3>Portal, CLI, MCP</h3><p>A portal in the browser, a command line and the MCP server – one Python package, no GPU needed.</p></div>
     </div>
   </section>
 
@@ -148,13 +166,14 @@
     <div class="wrap split">
       <div class="col">
         <p class="eyebrow-amber">Install</p>
-        <h2>Running in ten minutes.</h2>
-        <p class="lede-sm">Python 3.11 or newer. The core needs nothing else; local models, Gemini reviews and Fundus Cloud are optional extensions.</p>
+        <h2>Install in a few commands.</h2>
+        <p class="lede-sm">Python 3.11 or newer and git. Tested on Linux; macOS and Windows are supported but not yet fully tested. Local models, Gemini reviews and Fundus Cloud are optional extensions.</p>
         <a class="guide-link" href="https://github.com/falkue/fundus-app/blob/main/INSTALL.md">Full installation guide →</a>
       </div>
       <pre class="code pre-wrap"><code>git clone https://github.com/falkue/fundus-app fundus
 cd fundus &amp;&amp; python3 -m venv .venv
 .venv/bin/pip install -e ".[render]"
+.venv/bin/python -m playwright install chromium-headless-shell
 .venv/bin/fundus serve          # portal + MCP on :8010
 claude mcp add --transport http fundus \
     http://127.0.0.1:8010/mcp</code></pre>
@@ -168,18 +187,19 @@ claude mcp add --transport http fundus \
         <h2>Fundus on iPhone and iPad.</h2>
         <p>Browse your slide sets, read speaker notes and present – straight from your own Fundus server. No account, no tracking.</p>
       </div>
-      <a class="coming-link" href="https://github.com/falkue/fundus-app/blob/main/CHANGELOG.md">What changed in each release →</a>
+      <a class="coming-link" href="https://github.com/falkue/fundus-app/releases">Release notes on GitHub →</a>
     </div>
   </section>
 </main>
 
 <footer class="site-footer">
   <div class="wrap">
-    <span class="credit">© 2026 Fundus contributors · MIT licence</span>
+    <span class="credit">Fundus 0.3.5 · © 2026 Fundus contributors · MIT licence</span>
     <nav aria-label="Footer">
       <a href="privacy.html">Privacy</a>
       <a href="support.html">Support</a>
       <a href="imprint.html">Imprint</a>
+      <a href="https://github.com/falkue/fundus-app/releases">Releases</a>
       <a href="https://github.com/falkue/fundus-app">Source</a>
     </nav>
   </div>
