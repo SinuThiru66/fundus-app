@@ -32,12 +32,15 @@
  */
 import { el, pageHead, card, emptyNote, dl, segmented, badge, mark, icon, fullscreenToggle, dialogKeys } from '../lib/dom.js';
 import * as fmt from '../lib/fmt.js';
+import { sortedBy } from '../lib/sort.js';
 import { openReviewDialog, showCreated, slidePanel, stageChip, stageWhy, progressRow, REVIEW_STATUS } from './review-ui.js';
 import { anchor, shapeNode, newSvg, isShape } from './shapes.js';
 import { STAGE_KEYS, STAGE_NAME, stageKey, symbol, tileSymbols } from './stage-icons.js';
 import { moveDialog, trashAsk, moveRun } from './move-ui.js';
 import { favButton } from './fav.js';
 import { openShareDialog } from './cloud-ui.js';
+import { openMenu } from '../lib/menu.js';
+import { vorname, lockInfo, lockLine, lockBadgeText, teamApi } from './team-ui.js';
 
 const KIND = { chart: 'Chart', slide: 'Folie', section: 'Abschnitt', poster: 'Poster' };
 const KIND_FILTER = [{ value: 'all', label: 'Alle' }, { value: 'chart', label: 'Charts' }, { value: 'slide', label: 'Folien' }, { value: 'section', label: 'Abschnitte' }, { value: 'poster', label: 'Poster' }];
@@ -46,6 +49,8 @@ const POLICY = { share_everything: 'alles für alle Projekte', internal_default:
 const STATUS = { draft: 'Entwurf', final: 'final', presented: 'präsentiert' };
 const PALETTE = { hsg: 'HSG-Grün', blue: 'Blau', zhaw: 'Blau mit ZHAW-Logo' };
 const VIS = { public: 'für alle Projekte sichtbar', internal: 'nur im Projekt sichtbar' };
+const DATA_ICON = { table: 'ic-table', document: 'ic-doc', text: 'ic-para' };
+const DATA_KIND = { table: 'Tabelle', document: 'Dokumente', text: 'Text mit Fassungen' };
 const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
 const arr = (v) => (Array.isArray(v) ? v : []);
 /** replaceChildren() schreibt null als Text – Lücken vorher entfernen. */
@@ -138,32 +143,39 @@ function sharingControl(value, inheritLabel, onChange, label) {
   return seg;
 }
 
+// Gemini ein/aus (Verwaltung → Gemini): aus → kein Knopf „Mit Gemini prüfen“. Je Ansicht einmal frisch geholt.
+let geminiOn = null;
+
 export function render(root, ctx) {
+  fetch('/api/reviews/models', { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).then((d) => {
+    const on = d ? d.enabled !== false : null;
+    if (on !== geminiOn) { geminiOn = on; if (root.isConnected && typeof drawTools === 'function') try { drawTools(); } catch { /* noch nicht bereit */ } }
+  }).catch(() => {});
   let alive = true;
-  const head = pageHead({ title: 'Folien und Grafiken', accent: 'Folien', lede: 'Lade Projekte aus Fundus …' });
-  const crumb = el('span.label.fg-crumb', 'Projekt');
-  head.prepend(crumb);
+  // 0.3: Kopf mit Pfad (Projekt › Foliensatz ▾ › Deck), eine Werkzeugzeile, Raster oder Tabelle, Auswahlleiste unten,
+  // Inspector rechts statt Vollbild-Dialog. Aktionen je Ebene: Projekt (Seitenleiste ⋯), Foliensatz/Deck (⋯ im Kopf),
+  // Auswahl (Leiste unten), Folie (Inspector ⋯).
+  const head = el('header.fh');
   const tools = el('div.fg-tools');
-  // Name und Sichtbarkeit (Projekt, Foliensatz) – selten gebraucht, darum im Dialog „Einstellungen“ statt auf der Seite
+  // Name und Sichtbarkeit (Projekt oder Foliensatz) – über das Menü ⋯ der jeweiligen Ebene
   const share = el('div.fg-share');
-  const settingsDlg = el('dialog.dialog.fg-settings', { 'aria-label': 'Einstellungen' });
+  const settingsDlg = el('dialog.dialog.fg-settings', { 'aria-label': 'Name und Sichtbarkeit' });
   const settingsClose = el('button.btn', { type: 'button' }, 'Schliessen');
   settingsDlg.append(el('div.dialog__body', share, el('div.row.dialog__actions', settingsClose)));
   settingsClose.addEventListener('click', () => settingsDlg.close());
   settingsDlg.addEventListener('click', (e) => { if (e.target === settingsDlg) settingsDlg.close(); });
   document.body.append(settingsDlg);
-  const settingsLabel = el('span', 'Einstellungen');
-  const settingsBtn = el('button.btn.fg-settings__btn', { type: 'button', hidden: true, title: 'Name und Sichtbarkeit von Projekt und Foliensatz' },
-    icon('ic-gear', 'fg-settings__ic'), settingsLabel);
-  settingsBtn.addEventListener('click', () => { if (typeof settingsDlg.showModal === 'function') settingsDlg.showModal(); else settingsDlg.setAttribute('open', ''); });
-  head.querySelector('.page-head__row')?.append(settingsBtn);
+  const openSettings = (mode) => { drawShare(mode); if (typeof settingsDlg.showModal === 'function') settingsDlg.showModal(); else settingsDlg.setAttribute('open', ''); };
   const running = el('div.fg-running');
   const body = el('div.fg-body', { 'aria-live': 'polite' });
-  root.append(head, tools, running, body);
+  const insp = el('aside.fg-insp', { 'aria-label': 'Folie', hidden: true });
+  const selbar = el('div.fg-selbar', { role: 'toolbar', 'aria-label': 'Markierte Folien', hidden: true });
+  root.append(head, tools, running, el('div.fg-work', body, insp), selbar);
 
   const hp = hashParams();
   const st = { project: hp.get('p'), set: hp.get('set'), deck: hp.get('deck') || '', kind: 'all', q: '', data: null, overview: null,
-    sel: new Set(), counts: {}, status: {}, trust: 'all', last: null, wantSettings: hp.get('settings') === '1', fav: hp.get('fav') === '1' };
+    sel: new Set(), counts: {}, status: {}, trust: 'all', last: null, wantSettings: hp.get('settings') === '1' || hp.get('menu') === 'project', fav: hp.get('fav') === '1',
+    view: (() => { try { return localStorage.getItem('fundus-fg-view') || 'grid'; } catch { return 'grid'; } })(), focus: null, inspId: null, wantSlide: hp.get('e'), locksOnly: false };
   const selKey = () => `fundus-sel:${st.project}`;
   const loadSel = () => { try { st.sel = new Set(JSON.parse(localStorage.getItem(selKey()) || '[]')); } catch { st.sel = new Set(); } };
   const saveSel = () => { try { localStorage.setItem(selKey(), JSON.stringify([...st.sel])); } catch { /* privat */ } };
@@ -204,7 +216,14 @@ export function render(root, ctx) {
       if (st.deck && st.deck !== 'all' && !st.deck.includes(':')) st.deck = `deck:${st.deck}`;   // alte Links (#…&deck=<ordner>)
       if (st.deck && st.deck !== 'all' && !ordersOf().some((o) => o.key === st.deck)) st.deck = '';
       st.foreign = new Map();
-      drawHead(); drawTools(); drawShare(); drawGrid(); drawRunning();
+      drawHead(); drawTools(); drawGrid(); drawRunning();
+      if (st.wantSettings) { st.wantSettings = false; openSettings(st.set ? 'set' : 'project'); }
+      if (st.wantSlide) {      // Direktlink auf eine Folie: #folien?p=…&e=<id> (Palette, Belege, Heute)
+        const want = st.wantSlide; st.wantSlide = null;
+        let i = visible().findIndex((x) => String(x.id) === want);
+        if (i < 0 && orderNow()) { st.deck = 'all'; drawHead(); drawTools(); drawGrid(); i = visible().findIndex((x) => String(x.id) === want); }
+        if (i >= 0) focusSlide(i, true);
+      }
       return loadForeign();
     }).catch((e) => fail(e, 'Folien'));
   }
@@ -223,7 +242,8 @@ export function render(root, ctx) {
   loadOverview().then((ok) => ok && loadProject()).catch((e) => fail(e, 'Projekte'));
 
   const projectOf = () => arr(st.overview?.projects).find((p) => p.project === st.project) ?? null;
-  const setsOf = () => arr(st.data?.sets).length ? arr(st.data.sets) : arr(projectOf()?.sets);
+  // Foliensätze in der Reihenfolge, die für die Projekte gewählt ist (A–Z, neueste zuerst …)
+  const setsOf = () => sortedBy(arr(st.data?.sets).length ? arr(st.data.sets) : arr(projectOf()?.sets), st.overview?.project_sort);
   const setOf = () => setsOf().find((s) => String(s.id) === String(st.set)) ?? null;
   const decksOf = () => arr(st.data?.decks).filter((x) => !st.set || x.set_id === undefined || String(x.set_id) === String(st.set));
   /** Reihenfolgen: geordnete Decks (neueste zuerst), dann Deck-Ordner. slides: [{id, slot}] in Folienfolge. */
@@ -249,86 +269,192 @@ export function render(root, ctx) {
     return seq && newerOutside(seq) ? null : seq;
   };
 
-  /** Kopf: Projektname (eigener Name oder Kennung), Foliensatz, Zahlen. */
+  /** Kopf (0.3): Pfad Projekt › Foliensatz ▾, Überschrift = aktuelle Ebene, rechts „Prüfen ▾“ und das Menü ⋯ dieser Ebene. */
   function drawHead() {
     const d = st.data;
     const proj = { project: st.project, title: d.title ?? projectOf()?.title };
     const set = setOf();
+    const sets = setsOf();
     const items = arr(d.exhibits);
-    const ver = items.reduce((s, x) => s + (x.versions ?? 1), 0);
-    head.querySelector('h1').textContent = nameOf(proj);
-    crumb.textContent = proj.title ? `Projekt · Kennung ${st.project}` : 'Projekt';
+    const ver = items.reduce((s2, x) => s2 + (x.versions ?? 1), 0);
+    const order = orderNow();
+    const setBtn = el('button.fh-crumb__btn', { type: 'button', 'aria-haspopup': 'menu', title: 'Foliensatz wechseln' }, set ? setName(set) : (sets.length ? 'Alle Foliensätze' : 'Foliensatz'), ' ▾');
+    setBtn.addEventListener('click', () => openMenu(setBtn, [
+      sets.length > 1 ? ['Alle Foliensätze', () => { st.set = null; st.deck = ''; loadProject(); }] : null,
+      ...sets.map((x) => [`${setName(x)} (${fmt.int(x.exhibits ?? 0)})`, () => { st.set = String(x.id); st.deck = ''; loadProject(); }]),
+    ]));
+    const crumb = el('nav.fh-crumb', { 'aria-label': 'Pfad' },
+      el('a', { href: `#folien?p=${encodeURIComponent(st.project)}`, title: proj.title ? `Kennung ${st.project}` : '' }, nameOf(proj)), el('span.fh-sep', '›'), setBtn,
+      order ? el('span.fh-sep', '›') : null, order ? el('span.fh-crumb__deck', `Deck ${order.label}`) : null);
+    const review = el('button.btn.btn--small', { type: 'button', 'aria-haspopup': 'menu' }, 'Prüfen ▾');
+    review.addEventListener('click', () => openMenu(review, [
+      geminiOn === false ? null : [`Mit Gemini prüfen${st.sel.size ? ` (${st.sel.size} markiert)` : order ? ' (Deck)' : set ? ' (Foliensatz)' : ''}`, () => startReview('gemini')],
+      [`Personen einladen${st.sel.size ? ` (${st.sel.size} markiert)` : ''}`, () => startReview('people')],
+    ]));
+    const more = el('button.btn.btn--small', { type: 'button', 'aria-haspopup': 'menu', 'aria-label': set ? 'Aktionen für diesen Foliensatz' : 'Aktionen für dieses Projekt' }, '⋯');
+    more.addEventListener('click', () => openMenu(more, set ? setActions(set) : projectActions(proj)));
     const nArch = (set ? set.archived : projectOf()?.archived) ?? 0;
-    head.querySelector('.lede').replaceChildren(`${set ? `Foliensatz ${setName(set)}: ` : `${fmt.int(setsOf().length)} Foliensätze: `}${fmt.int(items.length)} Folien in ${fmt.int(ver)} Versionen. Ein Klick auf eine Vorschau zeigt die Folie gross.`,
-      ...(nArch ? [' ', el('a', { href: `#archiv?p=${encodeURIComponent(st.project)}` }, `${fmt.int(nArch)} archiviert`), '.'] : []));
-    document.title = `${nameOf(proj)}${set && setsOf().length > 1 ? ` · ${setName(set)}` : ''} · Fundus-Portal`;
+    const meta = isDataOnly() ? `noch keine Folien · ${fmt.int(arr(d.datasets).length)} Datensätze`
+      : `${fmt.int(items.length)} Folien · ${fmt.int(ver)} Versionen${set ? '' : ` · ${fmt.int(sets.length)} Foliensätze`}`;
+    const favs = arr(st.overview?.set_favorites);
+    const isFav = set && favs.includes(Number(set.id));
+    const star = set ? el('button.fh-star', { type: 'button', 'aria-pressed': String(!!isFav), class: `fh-star${isFav ? ' is-on' : ''}`,
+      title: isFav ? 'Favorit entfernen' : 'Foliensatz als Favorit: steht oben in der Seitenleiste und in der iPhone-App', 'aria-label': 'Foliensatz als Favorit' }, icon('ic-star', 'fh-star__ic')) : null;
+    star?.addEventListener('click', async () => {
+      const next = isFav ? favs.filter((x) => x !== Number(set.id)) : [...favs, Number(set.id)];
+      try {
+        await api('', { set_favorites: next }, '/api/portal/settings');
+        st.overview.set_favorites = next; drawHead(); ctx.refreshNav?.();
+        ctx.toast(isFav ? 'Favorit entfernt.' : 'Als Favorit oben in der Seitenleiste.');
+      } catch (e) { ctx.toast(`Nicht gespeichert: ${e.message}`, 5000); }
+    });
+    head.replaceChildren(crumb, el('div.fh-row', el('h1', set ? setName(set) : nameOf(proj)), star, el('span.fh-meta', meta,
+      nArch ? el('span', ' · ', el('a', { href: `#lebenszyklus?t=archiv&p=${encodeURIComponent(st.project)}` }, `${fmt.int(nArch)} archiviert`)) : null,
+      set?.locked ? el('span.fh-lock', ' · ', icon('ic-lock', 'fg-lock__icon'), ` gesperrt seit ${lockWhen(set.locked)}`) : null,
+      teamLocksMeta()),
+    el('span.fg-tools__grow'), isDataOnly() ? null : review, more));
+    document.title = `${set ? `${setName(set)} · ` : ''}${nameOf(proj)} · Fundus-Portal`;
+  }
+  /** „N Folien gesperrt (Sinu 2, du 1)“ des Teams – nur wenn das Projekt gemeinsam bearbeitet wird. */
+  function teamLocksMeta() {
+    const locks = st.data?.team?.locks;
+    if (!locks?.locked) return null;
+    const mine = (st.data?.exhibits ?? []).find((x) => x.team?.lock?.mine)?.team?.lock?.email ?? null;
+    const parts = Object.entries(locks.by ?? {}).map(([email, n]) => [email === mine ? 'du' : vorname(email), n]);
+    return el('span.fh-lock.fh-lock--team', ` · ${fmt.int(locks.locked)} ${locks.locked === 1 ? 'Folie' : 'Folien'} gesperrt (${parts.map(([w, n]) => `${w} ${n}`).join(', ')})`);
+  }
+  /** PowerPoint-Export (WP-5): das gezeigte Deck (geordnete Reihenfolge) oder der Foliensatz als .pptx – im neuen
+   *  Tab heruntergeladen. Rückfrage, ob nur Folien mit Prüfstand ≥ 2 (finale Decks) exportiert werden. */
+  const exportPptx = (set) => {
+    const ready = window.confirm('Nur Folien mit Prüfstand ≥ 2 exportieren (für finale Decks)?\n\nOK: nur geprüfte Folien · Abbrechen: alle Folien');
+    const order = orderNow();
+    const isDeck = order && order.kind === 'seq';
+    const target = isDeck ? `deck=${encodeURIComponent(order.key.slice(4))}` : `set=${encodeURIComponent(set.id)}`;
+    const url = `/api/exhibits/export.pptx?${target}&version=${isDeck ? 'deck' : 'current'}${ready ? '&only_ready=1' : ''}`;
+    window.open(url, '_blank');
+    ctx.toast(ready ? 'PowerPoint-Export (nur geprüfte Folien) gestartet.' : 'PowerPoint-Export gestartet.');
+  };
+  /** Menü ⋯ eines Foliensatzes: nur Aktionen dieser Ebene, Gefährliches zuletzt. */
+  function setActions(set) {
+    const lk = set.locked;
+    return [
+      ['Name und Sichtbarkeit …', () => openSettings('set')],
+      [lk ? 'Entsperren …' : 'Foliensatz sperren', async () => { if (await toggleLock(ctx, { set: set.id, slug: set.slug, locked: !!lk, what: `Foliensatz „${setName(set)}“` })) { await loadOverview(); await loadProject(); } }],
+      ['Teilen über Fundus Cloud …', () => startShare(true)],
+      ['Kennung kopieren', () => copyText(`${st.project}/${set.slug}`).then(() => ctx.toast('Kennung kopiert.'))],
+      ['Als PowerPoint exportieren …', () => exportPptx(set)],
+      ['—'],
+      ['In anderes Projekt verschieben …', async () => {
+        const to = await moveDialog({ mode: 'set', projects: st.overview?.projects, from: { project: st.project, set: set.id } });
+        if (to && await moveRun(ctx, { target: 'set', refs: [String(set.id)], to })) { st.set = null; await afterChange(); }
+      }],
+      ['Foliensatz archivieren', async () => { if (await archiveRun('set', [set.id], `Foliensatz „${setName(set)}“`)) { st.set = null; await afterChange(); } }, true],
+      ['Foliensatz löschen …', async () => { if (await trashAsk(ctx, { target: 'set', refs: [String(set.id)], label: setName(set) })) { st.set = null; await afterChange(); } }, true],
+    ];
+  }
+  /** Menü ⋯ eines Projekts (gleich wie das Kontextmenü in der Seitenleiste, dort „Weitere Projektaktionen“). */
+  function projectActions(proj) {
+    const label = nameOf(proj);
+    return [
+      ['Name und Sichtbarkeit …', () => openSettings('project')],
+      ['Teilen über Fundus Cloud …', () => startShare(true)],
+      ['Kennung kopieren', () => copyText(st.project).then(() => ctx.toast('Kennung kopiert.'))],
+      ['—'],
+      ['In anderes Projekt übernehmen …', async () => {
+        const to = await moveDialog({ mode: 'project', projects: st.overview?.projects, from: { project: st.project } });
+        if (to && await moveRun(ctx, { target: 'project', refs: [st.project], to })) { st.project = to; st.set = null; await afterChange(); }
+      }],
+      ['Projekt archivieren', async () => { if (await archiveRun('project', [st.project], `Projekt „${label}“`)) await afterChange(); }, true],
+      ['Projekt löschen …', async () => { if (await trashAsk(ctx, { target: 'project', refs: [st.project], label })) { st.project = null; st.set = null; await afterChange(); } }, true],
+    ];
   }
 
+  /** Eine Werkzeugzeile: Reihenfolge (Deck | Alle Folien), Filter, Art, Prüfstand, Favoriten, Raster | Tabelle, Dichte. */
   function drawTools() {
     setHash({ p: st.project, set: st.set, deck: st.deck, fav: st.fav ? '1' : '' });
     ctx.syncNav?.();
-    const rows = [];
-    const sets = setsOf();
-    if (sets.length) {
-      const opts = sets.length > 1 ? [{ value: '', label: 'alle', count: projectOf()?.exhibits }, ...sets.map((s) => ({ value: String(s.id), label: s.title || s.slug, count: s.exhibits }))]
-        : sets.map((s) => ({ value: String(s.id), label: s.title || s.slug, count: s.exhibits }));
-      const segS = segmented(opts, st.set ? String(st.set) : (sets.length > 1 ? '' : String(sets[0].id)),
-        (v) => { st.set = v || null; st.deck = ''; loadProject(); }, 'Foliensatz');
-      rows.push(el('div.fg-tools__row.fg-tools__row--sets', el('span.label', 'Foliensatz'), segS.el));   // schmal; breit: Seitenleiste
-    }
-    const kinds = segmented(KIND_FILTER, st.kind, (v) => { st.kind = v; drawGrid(); }, 'Art');
+    if (isDataOnly()) { tools.replaceChildren(); tools.style.display = 'none'; return; }
+    tools.style.display = '';
     const os = ordersOf();
-    const seqs = os.filter((o) => o.kind === 'seq');
-    const dks = os.filter((o) => o.kind === 'deck');
-    const sel = el('select.input.fg-select', { 'aria-label': 'Reihenfolge' },
-      seqs.length ? el('optgroup', { label: 'Deck-Reihenfolge' }, seqs.map((o) => el('option', { value: o.key },
-        `${o.label} (${fmt.int(o.slides.length)})${o.source === 'pdf' ? ' · aus PDF' : ''}`))) : null,
-      el('option', { value: 'all' }, 'Alle Folien, neueste zuerst'),
-      dks.length ? el('optgroup', { label: 'Deck-Ordner' }, dks.map((o) => el('option', { value: o.key }, `${o.label} (${fmt.int(o.slides.length)})`))) : null);
-    sel.value = orderNow()?.key ?? 'all';
-    sel.addEventListener('change', () => { st.deck = sel.value; setHash({ p: st.project, set: st.set, deck: st.deck, fav: st.fav ? '1' : '' }); drawGrid(); });
-    const nFav = arr(st.data?.exhibits).filter((x) => x.favorite).length;
-    const favT = el('button.btn.fv-filter', { type: 'button', 'aria-pressed': String(st.fav), class: st.fav ? 'btn fv-filter is-on' : 'btn fv-filter',
-      title: st.fav ? 'Wieder alle Folien zeigen' : 'Nur Folien mit Stern zeigen' }, icon('ic-star', 'fv-star__ic'), `Favoriten${nFav ? ` (${fmt.int(nFav)})` : ''}`);
-    favT.addEventListener('click', () => { st.fav = !st.fav; setHash({ p: st.project, set: st.set, deck: st.deck, fav: st.fav ? '1' : '' }); drawTools(); drawGrid(); });
-    const q = el('input.input.fg-search', { type: 'search', placeholder: 'Titel oder Text filtern', 'aria-label': 'Folien filtern', value: st.q });
+    const order = orderNow();
+    const items = [];
+    if (os.length) {
+      const mode = segmented([{ value: 'deck', label: 'Deck' }, { value: 'all', label: `Alle Folien (${fmt.int(arr(st.data?.exhibits).length)})` }], order ? 'deck' : 'all',
+        (v) => { st.deck = v === 'all' ? 'all' : (os.find((o) => o.kind === 'seq') ?? os[0]).key; drawHead(); drawTools(); drawGrid(); }, 'Reihenfolge');
+      items.push(mode.el);
+      if (order) {
+        const sel = el('select.input.fg-select', { 'aria-label': 'Deck wählen' }, os.map((o) => el('option', { value: o.key },
+          `${o.label} (${fmt.int(o.slides.length)})${o.source === 'pdf' ? ' · aus PDF' : ''}${o.kind === 'deck' ? ' · Ordner' : ''}`)));
+        sel.value = order.key;
+        sel.addEventListener('change', () => { st.deck = sel.value; drawHead(); drawTools(); drawGrid(); });
+        items.push(sel);
+      }
+    }
+    const q = el('input.input.fg-search', { type: 'search', placeholder: 'Filtern (/)', 'aria-label': 'Folien filtern', value: st.q });
     q.addEventListener('input', () => { st.q = q.value; drawGrid(); });
-    const zoom = el('input.fg-zoom__range', { type: 'range', min: 120, max: 560, step: 10, value: tileSize(), 'aria-label': 'Grösse der Folien' });
-    zoom.addEventListener('input', () => setTileSize(Number(zoom.value)));
-    rows.push(el('div.fg-tools__row.fg-show', { role: 'group', 'aria-label': 'Anzeigen' }, el('span.label', 'Anzeigen'), sel, kinds.el, favT, q,
-      el('span.fg-tools__grow'),
-      el('span.fg-zoom', { title: 'Grösse der Vorschauen' }, el('span.fg-zoom__icon.fg-zoom__icon--small', { 'aria-hidden': 'true' }), zoom, el('span.fg-zoom__icon', { 'aria-hidden': 'true' }))));
-    reviewSlot.replaceChildren(reviewRow());
-    rows.push(reviewSlot);
-    tools.replaceChildren(...rows);
+    const kind = el('select.input.fg-select.fg-kind', { 'aria-label': 'Art' }, KIND_FILTER.map((k) => el('option', { value: k.value }, k.value === 'all' ? 'Art: alle' : k.label)));
+    kind.value = st.kind;
+    kind.addEventListener('change', () => { st.kind = kind.value; drawGrid(); });
+    const nFav = arr(st.data?.exhibits).filter((x) => x.favorite).length;
+    const favT = nFav || st.fav ? el('button.btn.btn--small.fv-filter', { type: 'button', 'aria-pressed': String(st.fav), class: st.fav ? 'btn btn--small fv-filter is-on' : 'btn btn--small fv-filter',
+      title: st.fav ? 'Wieder alle Folien zeigen' : 'Nur Folien mit Stern zeigen' }, icon('ic-star', 'fv-star__ic'), fmt.int(nFav)) : null;
+    favT?.addEventListener('click', () => { st.fav = !st.fav; drawTools(); drawGrid(); });
+    const nLocked = arr(st.data?.exhibits).filter((x) => x.team?.lock).length;
+    const lockChip = st.data?.team ? el('button.btn.btn--small.fg-lock-filter', { type: 'button', 'aria-pressed': String(st.locksOnly),
+      class: `btn btn--small fg-lock-filter${st.locksOnly ? ' is-on' : ''}`,
+      title: st.locksOnly ? 'Wieder alle Folien zeigen' : 'Nur gesperrte Folien zeigen' }, icon('ic-lock', 'fg-lock__icon'), `gesperrt ${fmt.int(nLocked)}`) : null;
+    lockChip?.addEventListener('click', () => { st.locksOnly = !st.locksOnly; drawTools(); drawGrid(); });
+    const view = segmented([{ value: 'grid', label: 'Raster' }, { value: 'table', label: 'Tabelle' }], st.view, (v) => setView(v), 'Ansicht');
+    const dens = segmented([{ value: 'S', label: 'S' }, { value: 'M', label: 'M' }, { value: 'L', label: 'L' }], densityNow(), (v) => { setDensity(v); drawGrid(); }, 'Dichte');
+    dens.el.title = 'Grösse der Vorschauen bzw. Zeilenhöhe (1/2/3)';
+    tools.replaceChildren(el('div.fg-tools__row', ...items, q, kind, stageSlot, favT ?? '', lockChip ?? '', el('span.fg-tools__grow'), view.el, dens.el));
+  }
+  const stageSlot = el('span.fg-stage-slot');
+  function setView(v) { st.view = v; try { localStorage.setItem('fundus-fg-view', v); } catch { /* privat */ } drawTools(); drawGrid(); }
+
+  /** Projekt ohne Foliensätze und Folien, nur mit zugeordneten Daten. */
+  function isDataOnly() {
+    return !arr(st.data?.exhibits).length && !arr(st.data?.sets).length && arr(st.data?.datasets).length > 0;
   }
 
-  const reviewSlot = el('div.fg-review-slot');   // neu gezeichnet mit dem Raster: „alle N sichtbaren“ folgt den Filtern
-
-  /** Markierte Folien und die beiden Prüfwege. Markiert wird von Hand (Kästchen) oder „alle sichtbaren“ – was sichtbar
-   *  ist, bestimmt die Zeile „Anzeigen“ (Reihenfolge, Art, Prüfstand, Text). */
-  function reviewRow() {
+  /** Auswahlleiste (0.3): erscheint nur, wenn Folien markiert sind, und gilt nur für die Markierung. */
+  function drawSelbar() {
     const n = st.sel.size;
+    selbar.hidden = !n;
+    if (!n) { selbar.replaceChildren(); return; }
+    const ids = () => [...st.sel];
+    const b = (label, fn, cls = '', key = '') => {
+      const x = el('button.fg-selbar__btn', { type: 'button', class: `fg-selbar__btn${cls ? ` ${cls}` : ''}`, title: key ? `Taste ${key}` : '' }, label, key ? el('kbd', key) : null);
+      x.addEventListener('click', fn);
+      return x;
+    };
     const vis = visible().length;
-    const all = el('button.btn.btn--ghost.btn--small', { type: 'button', disabled: !vis }, `Alle ${fmt.int(vis)} sichtbaren markieren`);
-    all.addEventListener('click', () => { visible().forEach((x) => st.sel.add(x.id)); saveSel(); drawTools(); drawGrid(); });
-    const none = n ? el('button.btn.btn--ghost.btn--small', { type: 'button' }, 'Keine') : null;
-    none?.addEventListener('click', () => { st.sel.clear(); saveSel(); drawTools(); drawGrid(); });
-    const gem = el('button.btn', { type: 'button' }, 'Mit Gemini prüfen');
-    gem.addEventListener('click', () => startReview('gemini'));
-    const ppl = el('button.btn.btn--primary', { type: 'button' }, 'Personen einladen');
-    ppl.addEventListener('click', () => startReview('people'));
-    const cl = el('button.btn', { type: 'button', title: 'Markierte Folien, Foliensatz oder Projekt Ende-zu-Ende verschlüsselt an das Fundus einer anderen Person senden' }, 'Teilen über Fundus Cloud …');
-    cl.addEventListener('click', () => startShare());
-    const mv = n ? el('button.btn', { type: 'button', title: 'Markierte Folien in einen anderen Foliensatz oder ein anderes Projekt' }, 'Verschieben …') : null;
-    mv?.addEventListener('click', () => moveSlides([...st.sel], `${fmt.int(n)} Folien`));
-    const arc = n ? el('button.btn', { type: 'button', title: 'Markierte Folien archivieren: auffindbar, aber nicht mehr hier gelistet' }, icon('ic-archive', 'fg-lock__icon'), 'Archivieren') : null;
-    arc?.addEventListener('click', () => archiveSlides([...st.sel]));
-    const del = n ? el('button.btn', { type: 'button', title: 'Markierte Folien in den Papierkorb' }, icon('ic-trash', 'fg-lock__icon'), 'Löschen') : null;
-    del?.addEventListener('click', () => trashSlides([...st.sel], `${fmt.int(n)} markierte Folien`));
-    return el('div.fg-tools__row.fg-review', { role: 'group', 'aria-label': 'Prüfen' }, el('span.label', 'Prüfen'),
-      el('span.small', { class: n ? 'small fg-review__n' : 'small muted' }, n ? `${fmt.int(n)} Folien markiert` : 'Keine Folie markiert'),
-      ...kids(all, none, mv, arc, del), el('span.fg-tools__grow'), cl, gem, ppl);
+    const more = b('⋯', () => openMenu(more, [
+      ['Teilen über Fundus Cloud …', () => startShare(false)],
+      ...teamMenuEntries(),
+      [`Alle ${fmt.int(vis)} sichtbaren markieren`, () => { visible().forEach((x) => st.sel.add(x.id)); saveSel(); drawGrid(); }],
+      ['—'],
+      ['Archivieren', () => archiveSlides(ids()), true],
+      ['In den Papierkorb', () => trashSlides(ids(), `${fmt.int(n)} markierte Folien`), true],
+    ]));
+    const clear = b('✕', () => { st.sel.clear(); saveSel(); drawGrid(); }, 'fg-selbar__x', 'Esc');
+    clear.setAttribute('aria-label', 'Auswahl aufheben');
+    selbar.replaceChildren(el('strong.fg-selbar__n', `${fmt.int(n)} markiert`),
+      geminiOn === false ? '' : b('Mit Gemini prüfen', () => startReview('gemini'), 'fg-selbar__btn--primary', 'G'),
+      b('Personen einladen', () => startReview('people'), '', 'P'),
+      b('Favorit', () => favSelection(), '', 'S'),
+      b('Verschieben …', () => moveSlides(ids(), `${fmt.int(n)} Folien`), '', 'M'),
+      more, el('span.fg-selbar__sep'), clear);
+  }
+  async function favSelection() {
+    const items = arr(st.data?.exhibits).filter((x) => st.sel.has(x.id));
+    const on = items.some((x) => !x.favorite);
+    try {
+      await api('', { refs: items.map((x) => String(x.id)), on }, '/api/favorites');
+      items.forEach((x) => favSync(x.id, on));
+      ctx.toast(on ? `${fmt.int(items.length)} Favoriten gesetzt.` : 'Favoriten entfernt.');
+      drawTools(); drawGrid();
+    } catch (e) { ctx.toast(`Nicht gespeichert: ${e.message}`, 5000); }
   }
 
   /** Nach Verschieben oder Löschen: Auswahl leeren, Projekte und Folien neu laden (das Projekt kann weg sein). */
@@ -369,16 +495,63 @@ export function render(root, ctx) {
     if (!r) return;
     showCreated(r, ctx);
     st.sel.clear(); saveSel();
-    drawTools(); drawGrid(); ctx.refreshNav?.();
+    drawGrid(); ctx.refreshNav?.();
   }
 
   /** Teilen über Fundus Cloud (cloud-ui.js): Auswahl, Foliensatz oder Projekt an andere Fundus-Installationen. */
-  async function startShare() {
+  async function startShare(whole = false) {
     const set = setOf();
     const shown = visible().map((x) => x.id);
-    const selection = [...shown.filter((id) => st.sel.has(id)), ...[...st.sel].filter((id) => !shown.includes(id))];
+    const selection = whole ? [] : [...shown.filter((id) => st.sel.has(id)), ...[...st.sel].filter((id) => !shown.includes(id))];
     const proj = { project: st.project, title: st.data.title ?? projectOf()?.title };
     await openShareDialog({ project: st.project, projectName: nameOf(proj), set: set ? { id: set.id, name: setName(set) } : null, selection, ctx });
+  }
+
+  /** Abgelaufene Sperre lösen (jedes Mitglied): Bestätigung, dann POST release_expired. */
+  async function releaseExpired(x) {
+    const team = st.data?.team;
+    if (!team) return;
+    const ok = window.confirm(`Abgelaufene Sperre auf „${x.title || x.slug}“ lösen? Sie wird freigegeben – für alle Mitglieder.`);
+    if (!ok) return;
+    try {
+      await teamApi('release_expired', { team: team.id, refs: [x.team?.gid ?? x.id], confirm: true });
+      ctx.toast('Abgelaufene Sperre gelöst.');
+    } catch (e) { ctx.toast(`Nicht gelöst: ${e.message}`, 6000); }
+    loadProject();
+  }
+
+  /** Team-Aktion (Auschecken / Einchecken / Sperre lösen / abgelaufene Sperre lösen) für gewählte Folien. */
+  async function teamAction(kind, slides) {
+    const team = st.data?.team;
+    if (!team || !slides.length) return;
+    const refs = slides.map((x) => x.team?.gid ?? x.id);
+    try {
+      if (kind === 'release_expired') {
+        const ok = window.confirm(`Abgelaufene Sperren lösen? Betrifft andere Personen – nur wirklich abgelaufene Sperren.`);
+        if (!ok) return;
+        await teamApi('release_expired', { team: team.id, refs, confirm: true });
+      } else {
+        await teamApi(kind, { refs });
+      }
+      const verbs = { checkout: 'ausgecheckt', checkin: 'eingecheckt', release: 'Sperre gelöst', release_expired: 'abgelaufene Sperre gelöst' };
+      const v = verbs[kind] ?? 'erledigt';
+      ctx.toast(slides.length === 1 ? `Folie ${v}.` : `${fmt.int(slides.length)} Folien ${v}.`);
+    } catch (e) { ctx.toast(`Nicht geändert: ${e.message}`, 6000); }
+    loadProject();
+  }
+
+  /** Menü-Einträge für gewählte Team-Folien (aus dem Auswahlmenü „⋯“). */
+  function teamMenuEntries() {
+    const by = new Map(arr(st.data?.exhibits).map((x) => [x.id, x]));
+    const teamSlides = [...st.sel].map((id) => by.get(id)).filter((x) => x?.team);
+    if (!teamSlides.length) return [];
+    const mine = teamSlides.filter((x) => x.team.lock?.mine && !x.team.lock?.expired);
+    const expired = teamSlides.filter((x) => x.team.lock?.expired);
+    const entries = [['Auschecken', () => teamAction('checkout', teamSlides)]];
+    if (mine.length) entries.push(['Einchecken', () => teamAction('checkin', mine)]);
+    if (mine.length) entries.push(['Sperre lösen', () => teamAction('release', mine)]);
+    if (expired.length) entries.push(['Abgelaufene Sperre lösen', () => teamAction('release_expired', expired)]);
+    return entries;
   }
 
   /** Laufende Prüfungen dieses Projekts bzw. Foliensatzes: wer prüft, wie weit jede Person ist. */
@@ -395,8 +568,9 @@ export function render(root, ctx) {
     }).catch(() => running.replaceChildren());
   }
 
-  /** Name und Sichtbarkeit für andere Projekte: Projekt- und (falls gewählt) Foliensatz-Ebene. */
-  function drawShare() {
+  /** Dialog „Name und Sichtbarkeit“ einer Ebene (mode 'project' | 'set'). Verschieben, Archivieren und Löschen stehen im
+   *  Menü ⋯ derselben Ebene, nicht mehr hier. */
+  function drawShare(mode = 'project') {
     const d = st.data;
     const items = arr(d.exhibits);
     const internal = items.filter((x) => x.visibility === 'internal').length;
@@ -418,12 +592,8 @@ export function render(root, ctx) {
     };
     const rows = [];
     const proj = { project: st.project, title: d.title ?? projectOf()?.title };
-    const pc = sharingControl(d.sharing, `wie Grundregel (${policy})`, (v) => save({ project: st.project, sharing: v }, `Projekt ${nameOf(proj)}`), 'Sichtbarkeit des Projekts');
-    rows.push(el('div.fg-share__row',
-      el('div.fg-share__label', 'Projekt', el('small', `Kennung ${st.project}`)),
-      el('div.fg-share__ctl', nameField(proj.title, st.project, (t) => rename({ project: st.project, title: t }, 'Projekt'), 'Eigener Name des Projekts'), pc.el)));
     const set = setOf();
-    if (set) {
+    if (mode === 'set' && set) {
       const sc = sharingControl(set.sharing, 'wie Projekt', (v) => save({ set: set.id, sharing: v }, `Foliensatz ${setName(set)}`), 'Sichtbarkeit des Foliensatzes');
       rows.push(el('div.fg-share__row',
         el('div.fg-share__label', 'Foliensatz', el('small', `Kennung ${set.slug}${set.is_default ? ' (Standard)' : ''}`)),
@@ -431,59 +601,14 @@ export function render(root, ctx) {
           if (!t) { ctx.toast('Ein Foliensatz braucht einen Namen.', 4000); return Promise.reject(new Error('leer')); }
           return rename({ set: set.id, title: t }, 'Foliensatz');
         }, 'Eigener Name des Foliensatzes'), sc.el)));
-      const lk = set.locked;
-      const lockBtn = el('button.btn', { type: 'button' }, icon('ic-lock', 'fg-lock__icon'), lk ? 'Entsperren …' : 'Foliensatz sperren');
-      lockBtn.addEventListener('click', async () => {
-        if (await toggleLock(ctx, { set: set.id, slug: set.slug, locked: !!lk, what: `Foliensatz „${setName(set)}“` })) {
-          await loadOverview(); await loadProject();
-        }
-      });
+    } else {
+      const pc = sharingControl(d.sharing, `wie Grundregel (${policy})`, (v) => save({ project: st.project, sharing: v }, `Projekt ${nameOf(proj)}`), 'Sichtbarkeit des Projekts');
       rows.push(el('div.fg-share__row',
-        el('div.fg-share__label', 'Sperre', el('small', lk ? `gesperrt seit ${lockWhen(lk)}` : 'nicht gesperrt')),
-        el('div.fg-share__ctl', el('p.small.muted', lk
-          ? `Gesperrt${lk.note ? ` („${lk.note}“)` : ''}: keine neue Version, kein Verschieben, Ordner, Name und Deck-Reihenfolge fix. Weiterarbeiten an einer Kopie (Sessions: fundus_exhibit_copy).`
-          : 'Sperren friert alle Folien des Satzes ein (keine Änderung mehr). Kopieren bleibt möglich; entsperren nur hier.'), lockBtn)));
+        el('div.fg-share__label', 'Projekt', el('small', `Kennung ${st.project}`)),
+        el('div.fg-share__ctl', nameField(proj.title, st.project, (t) => rename({ project: st.project, title: t }, 'Projekt'), 'Eigener Name des Projekts'), pc.el)));
     }
-    // Verschieben und Löschen (Papierkorb) – Foliensatz und Projekt
-    const projLabel = nameOf(proj);
-    const pMove = el('button.btn', { type: 'button' }, 'In anderes Projekt übernehmen …');
-    pMove.addEventListener('click', async () => {
-      const to = await moveDialog({ mode: 'project', projects: st.overview?.projects, from: { project: st.project } });
-      if (to && await moveRun(ctx, { target: 'project', refs: [st.project], to })) { settingsDlg.close(); st.project = to; st.set = null; await afterChange(); }
-    });
-    const pDel = el('button.btn', { type: 'button' }, icon('ic-trash', 'fg-lock__icon'), 'Projekt löschen');
-    pDel.addEventListener('click', async () => {
-      if (await trashAsk(ctx, { target: 'project', refs: [st.project], label: projLabel })) { settingsDlg.close(); st.project = null; st.set = null; await afterChange(); }
-    });
-    const sMove = set ? el('button.btn', { type: 'button' }, 'In anderes Projekt verschieben …') : null;
-    sMove?.addEventListener('click', async () => {
-      const to = await moveDialog({ mode: 'set', projects: st.overview?.projects, from: { project: st.project, set: set.id } });
-      if (to && await moveRun(ctx, { target: 'set', refs: [String(set.id)], to })) { settingsDlg.close(); st.set = null; await afterChange(); }
-    });
-    const sDel = set ? el('button.btn', { type: 'button' }, icon('ic-trash', 'fg-lock__icon'), 'Foliensatz löschen') : null;
-    sDel?.addEventListener('click', async () => {
-      if (await trashAsk(ctx, { target: 'set', refs: [String(set.id)], label: setName(set) })) { settingsDlg.close(); st.set = null; await afterChange(); }
-    });
-    const sArc = set ? el('button.btn', { type: 'button' }, icon('ic-archive', 'fg-lock__icon'), 'Foliensatz archivieren') : null;
-    sArc?.addEventListener('click', async () => {
-      if (await archiveRun('set', [set.id], `Foliensatz „${setName(set)}“`)) { settingsDlg.close(); await afterChange(); }
-    });
-    const pArc = el('button.btn', { type: 'button' }, icon('ic-archive', 'fg-lock__icon'), 'Projekt archivieren');
-    pArc.addEventListener('click', async () => {
-      if (await archiveRun('project', [st.project], `Projekt „${projLabel}“`)) { settingsDlg.close(); await afterChange(); }
-    });
-    rows.push(el('div.fg-share__row',
-      el('div.fg-share__label', 'Verschieben, archivieren, löschen', el('small', 'Archiviertes bleibt auffindbar; Gelöschtes liegt 30 Tage im Papierkorb')),
-      el('div.fg-share__ctl', el('div.row.fg-mv', ...kids(sMove, sArc, sDel)), el('div.row.fg-mv', pMove, pArc, pDel))));
-    settingsBtn.hidden = false;
-    settingsLabel.textContent = 'Einstellungen';
-    if (st.wantSettings) {     // aus dem Zahnrad in der Seitenleiste
-      st.wantSettings = false;
-      if (!settingsDlg.open) settingsBtn.click();
-    }
-    settingsBtn.title = set ? 'Name, Sichtbarkeit, Sperre, Archiv und Löschen von Projekt und Foliensatz' : 'Name, Sichtbarkeit, Archiv und Löschen des Projekts';
-    share.replaceChildren(card({ title: set ? 'Name, Sichtbarkeit und Sperre' : 'Name und Sichtbarkeit', accent: 'Name', cls: 'fg-share__card', flat: true,
-      sub: `Eigene Namen ändern nur die Anzeige, die Kennungen bleiben. Sichtbarkeit für andere Projekte gilt für alle Folien ohne eigene Einstellung; einzelne Folien lassen sich in der Grossansicht ausnehmen. Stand: ${fmt.int(items.length - internal)} von ${fmt.int(items.length)} Folien für alle Projekte sichtbar, ${fmt.int(internal)} nur im Projekt${own ? `, ${fmt.int(own)} mit eigener Einstellung` : ''}.` }, ...rows));
+    share.replaceChildren(card({ title: mode === 'set' ? 'Foliensatz: Name und Sichtbarkeit' : 'Projekt: Name und Sichtbarkeit', cls: 'fg-share__card', flat: true,
+      sub: `Eigene Namen ändern nur die Anzeige, die Kennungen bleiben. Sichtbarkeit für andere Projekte gilt für alle Folien ohne eigene Einstellung. Stand: ${fmt.int(items.length - internal)} von ${fmt.int(items.length)} Folien für alle Projekte sichtbar, ${fmt.int(internal)} nur im Projekt${own ? `, ${fmt.int(own)} mit eigener Einstellung` : ''}.` }, ...rows));
   }
 
   /** Stern auch im geladenen Projekt nachführen (Deck-Reihenfolgen zeigen Kopien der Einträge). */
@@ -509,6 +634,7 @@ export function render(root, ctx) {
     const lvl = (x) => st.status[x.id] ?? st.status[String(x.id)];
     const trustOk = (x) => !withStage || st.trust === 'all' || stageKey(x, lvl(x)) === st.trust;
     return list.filter((x) => trustOk(x) && (st.kind === 'all' || x.kind === st.kind) && (!st.fav || x.favorite)
+      && (!st.locksOnly || x.team?.lock)
       && words.every((w) => `${x.title ?? ''} ${x.eyebrow ?? ''} ${x.so_what ?? ''} ${x.slug} ${x.chart_types ?? ''}`.toLowerCase().includes(w)));
   }
 
@@ -523,64 +649,274 @@ export function render(root, ctx) {
       const on = st.trust === k;
       const b = el('button.st-bar__btn', { type: 'button', 'aria-pressed': String(on), class: on ? 'st-bar__btn is-on' : 'st-bar__btn',
         data: { tip: `${STAGE_NAME[k]}: ${n[k]} Folien\n${on ? 'Klick: wieder alle zeigen' : 'Klick: nur diese zeigen'}` },
-        'aria-label': `${STAGE_NAME[k]}: ${n[k]} Folien` }, symbol(`st-${k}`), el('span', String(n[k])));
+        'aria-label': `${STAGE_NAME[k]}: ${n[k]} Folien` }, symbol(`st-${k}`), el('span', `${fmt.int(n[k])} ${STAGE_SHORT[k] ?? ''}`));
       b.addEventListener('click', () => { st.trust = on ? 'all' : k; drawGrid(); });
       return b;
     }));
   }
 
-  /** Hinweis, wenn die gezeigte Deck-Reihenfolge nicht alle Folien enthält (neue Folien, Deck nicht nachgeführt). */
+  /** Kleiner Hinweis, wenn das gezeigte Deck nicht alle Folien enthält oder älter als neue Folien ist. */
   function outsideNote() {
     const order = orderNow();
     if (!order) {
       const seq = st.deck ? null : ordersOf().find((o) => o.kind === 'seq');
       const n = seq ? newerOutside(seq) : 0;
       if (!n) return null;
-      const btn = el('button.btn.btn--small', { type: 'button' }, 'Deck-Reihenfolge zeigen');
-      btn.addEventListener('click', () => { st.deck = seq.key; drawTools(); drawGrid(); });
-      return el('p.small.fg-outside', `Alle Folien, neueste zuerst: Die Deck-Reihenfolge „${seq.label}“ (${fmt.int(seq.slides.length)} Folien) ist älter als ${fmt.int(n)} Folien, die nicht darin stehen. `, btn);
+      const btn = el('button.fg-chip', { type: 'button', title: `Das Deck „${seq.label}“ ist älter als ${n} neue Folien` }, `Deck „${seq.label}“ veraltet · trotzdem zeigen ▸`);
+      btn.addEventListener('click', () => { st.deck = seq.key; drawHead(); drawTools(); drawGrid(); });
+      return btn;
     }
-    const inOrder = new Set(order.slides.map((s) => s.id));
+    const inOrder = new Set(order.slides.map((s2) => s2.id));
     const rest = arr(st.data.exhibits).filter((x) => !inOrder.has(x.id)).length;
     const own = new Set(arr(st.data.exhibits).map((x) => x.id));
-    const other = st.set ? order.slides.filter((s) => !own.has(s.id)).length : 0;
-    if (!rest && !other) return null;
-    const set = setOf();
-    const parts = [`Gezeigt wird das Deck „${order.label}“ mit ${fmt.int(order.slides.length)} Folien`];
-    if (other) parts.push(`davon ${fmt.int(other)} aus anderen Foliensätzen (an der Kachel vermerkt)`);
-    const txt = `${parts.join(', ')}.${rest ? ` ${fmt.int(rest)} Folien${set ? ` des Foliensatzes ${setName(set)}` : ''} stehen nicht in diesem Deck.` : ''} `;
-    const btn = rest ? el('button.btn.btn--small', { type: 'button' }, set ? 'Alle Folien des Foliensatzes zeigen' : 'Alle Folien zeigen') : null;
-    btn?.addEventListener('click', () => { st.deck = 'all'; drawTools(); drawGrid(); });
-    return el('p.small.fg-outside', txt, btn);
+    const other = st.set ? order.slides.filter((s2) => !own.has(s2.id)).length : 0;
+    const out = [];
+    if (other) out.push(el('span.fg-chip.fg-chip--info', `${fmt.int(other)} aus anderen Foliensätzen`));
+    if (rest) {
+      const btn = el('button.fg-chip', { type: 'button' }, `${fmt.int(rest)} nicht im Deck ▸`);
+      btn.addEventListener('click', () => { st.deck = 'all'; drawHead(); drawTools(); drawGrid(); });
+      out.push(btn);
+    }
+    return out.length ? el('span.fg-chips', out) : null;
   }
 
   function drawGrid() {
     applyTileSize();
     const list = visible();
+    st.list = list;
     const all = arr(st.data.exhibits).length;
-    const grid = el('div.fg-grid', { role: 'list' });
-    list.forEach((x, i) => grid.append(tile(x, () => openLightbox(list, i), {
-      selected: st.sel.has(x.id), open: st.counts[x.id] ?? st.counts[String(x.id)], status: st.status[x.id] ?? st.status[String(x.id)],
-      ctx, onFav: (on) => { favSync(x.id, on); drawTools(); if (st.fav) drawGrid(); },
-      onToggle: (on, shift) => {
-        if (shift && st.last !== null) {
-          const [a, b] = [Math.min(st.last, i), Math.max(st.last, i)];
-          list.slice(a, b + 1).forEach((y) => (on ? st.sel.add(y.id) : st.sel.delete(y.id)));
-        } else if (on) st.sel.add(x.id); else st.sel.delete(x.id);
-        st.last = i; saveSel(); drawTools(); drawGrid();
-      } })));
+    const toggle = (x, i, on, shift) => {
+      if (shift && st.last !== null) {
+        const [a, b] = [Math.min(st.last, i), Math.max(st.last, i)];
+        list.slice(a, b + 1).forEach((y) => (on ? st.sel.add(y.id) : st.sel.delete(y.id)));
+      } else if (on) st.sel.add(x.id); else st.sel.delete(x.id);
+      st.last = i; saveSel(); drawGrid();
+    };
+    let view;
+    if (st.view === 'table') view = slideTable(list, toggle);
+    else {
+      view = el('div.fg-grid', { role: 'list' });
+      list.forEach((x, i) => view.append(tile(x, () => focusSlide(i, true), {
+        selected: st.sel.has(x.id), focused: st.inspId === x.id, open: st.counts[x.id] ?? st.counts[String(x.id)], status: st.status[x.id] ?? st.status[String(x.id)],
+        ctx, onFav: (on) => { favSync(x.id, on); drawTools(); if (st.fav) drawGrid(); },
+        onBig: () => openLightbox(list, i, { full: true }), onToggle: (on, shift) => toggle(x, i, on, shift),
+        onReleaseExpired: (x2) => releaseExpired(x2) })));
+    }
     const set = setOf();
-    reviewSlot.replaceChildren(reviewRow());
+    stageSlot.replaceChildren(stageBar() ?? '');
+    const dataOnly = isDataOnly();
+    const order = orderNow();
+    const count = el('span.small.muted.fg-count', order ? `${fmt.int(list.length)} von ${fmt.int(order.slides.length)} im Deck`
+      : `${fmt.int(list.length)} von ${fmt.int(all)} Folien${set ? '' : ' aller Foliensätze'}, neueste zuerst`, st.fav ? ' · nur Favoriten' : '', st.kind !== 'all' || st.q ? ' · gefiltert' : '', st.locksOnly ? ' · nur gesperrte' : '');
     body.replaceChildren(...kids(
-      stageBar(),
-      set?.locked ? el('p.small.fg-locked', icon('ic-lock', 'fg-lock__icon'), ` Foliensatz gesperrt seit ${lockWhen(set.locked)}${set.locked.note ? ` · ${set.locked.note}` : ''}`) : null,
-      outsideNote(),
-      el('p.small.muted.fg-count', `${orderNow() ? `${fmt.int(list.length)} von ${fmt.int(orderNow().slides.length)} Folien im Deck ${orderNow().label}` : `${fmt.int(list.length)} von ${fmt.int(all)} Folien${set ? ` im Foliensatz ${setName(set)}` : ''}, neueste zuerst`}${st.fav ? ', nur Favoriten' : ''}${st.kind !== 'all' || st.q ? ' (gefiltert)' : ''}`),
-      list.length ? grid : card({}, emptyNote(st.fav ? 'Keine Favoriten in dieser Auswahl. Den Stern setzt du an einer Folie (oben rechts an der Kachel oder in der Grossansicht).' : 'Keine Folie passt zu dieser Auswahl.'))));
+      dataOnly ? null : el('div.fg-statusline', count, outsideNote()),
+      dataOnly ? null : list.length ? view : card({}, emptyNote(st.fav ? 'Keine Favoriten in dieser Auswahl.' : 'Keine Folie passt zu dieser Auswahl.')),
+      dataSection()));
+    drawSelbar();
+    if (st.inspId != null) {
+      const j = list.findIndex((x) => x.id === st.inspId);
+      if (j < 0) closeInspector(); else st.focus = j;
+    }
+  }
+
+  /** Tabellenansicht: eine Zeile je Folie mit Prüfstand, offenen Punkten, Version, Stand, Quellen. */
+  function slideTable(list, toggle) {
+    const tb = el('tbody');
+    list.forEach((x, i) => {
+      const stx = st.status[x.id] ?? st.status[String(x.id)];
+      const key = stageKey(x, stx);
+      const fb = st.counts[x.id] ?? st.counts[String(x.id)];
+      const openN = (fb?.open ?? 0) + (fb?.decision ?? 0);
+      const box = el('input', { type: 'checkbox', checked: st.sel.has(x.id), 'aria-label': `${x.title ?? x.slug} markieren` });
+      box.addEventListener('click', (e) => { e.stopPropagation(); toggle(x, i, box.checked, e.shiftKey); });
+      const srcN = x.sources ? String(x.sources).split(' · ').filter(Boolean).length : 0;
+      const tr = el('tr', { class: `${st.sel.has(x.id) ? 'is-sel' : ''}${st.inspId === x.id ? ' is-focus' : ''}`, data: { i: String(i) }, tabindex: '-1' },
+        el('td.fg-t__chk', box),
+        el('td.fg-t__n', x.slot ?? String(i + 1)),
+        el('td.fg-t__img', { title: 'Folie im Vollbild', on: { click: (e) => { e.stopPropagation(); openLightbox(list, i, { full: true }); } } },
+          x.preview ? el('img', { src: x.preview, alt: '', loading: 'lazy' }) : ''),
+        el('td.fg-t__title', { title: x.title ?? x.slug }, x.title || x.slug, x.otherSet ? el('span.fg-tag', ` aus ${x.otherSet}`) : null),
+        el('td', KIND[x.kind] ?? x.kind),
+        el('td.fg-t__stage', symbol(`st-${key}`), el('span', STAGE_SHORT[key] ?? '')),
+        (() => {
+          const i = lockInfo(x);
+          if (!i) return el('td.fg-t__lock', '–');
+          const tone = i.expired ? 'expired' : i.mine ? 'mine' : 'other';
+          return el('td.fg-t__lock', { class: `fg-t__lock fg-t__lock--${tone}`, title: i.mine ? 'Deine Sperre' : `Gehalten von ${vorname(i.email)}` }, lockLine(x));
+        })(),
+        el('td.fg-t__num', { class: `fg-t__num${openN ? ' fg-t__open' : ''}` }, openN ? fmt.int(openN) : '–'),
+        el('td.fg-t__num', isNum(x.version) ? `v${x.version}/${x.versions ?? x.version}` : ''),
+        el('td.fg-t__num', x.updated_at ? fmt.dateTime(x.updated_at.replace(' ', 'T')) : ''),
+        el('td.fg-t__num', srcN ? fmt.int(srcN) : '–'));
+      tr.addEventListener('click', () => focusSlide(i, true));
+      tr.addEventListener('dblclick', () => openLightbox(list, i, { full: true }));
+      tb.append(tr);
+    });
+    return el('div.fg-tablewrap', el('table.fg-table',
+      el('thead', el('tr', el('th', ''), el('th', '#'), el('th', ''), el('th', 'Titel'), el('th', 'Art'), el('th', 'Prüfstand'),
+        el('th', 'Sperre'),
+        el('th.fg-t__num', 'Offen'), el('th.fg-t__num', 'Version'), el('th.fg-t__num', 'Stand'), el('th.fg-t__num', 'Quellen'))), tb));
+  }
+
+  /* ------------------------------------------------------------ Inspector (0.3) */
+  /** Folie i der sichtbaren Liste fokussieren; open=true öffnet den Inspector. */
+  function focusSlide(i, open = false) {
+    const list = st.list ?? visible();
+    if (!list.length) return;
+    st.focus = Math.max(0, Math.min(list.length - 1, i));
+    const x = list[st.focus];
+    body.querySelectorAll('.fg-tile-wrap, .fg-table tr').forEach((n) => n.classList.remove('is-focus'));
+    const node = st.view === 'table' ? body.querySelector(`.fg-table tr[data-i="${st.focus}"]`) : body.querySelectorAll('.fg-tile-wrap')[st.focus];
+    node?.classList.add('is-focus');
+    node?.scrollIntoView({ block: 'nearest' });
+    if (open || st.inspId != null) openInspector(x);
+  }
+  function closeInspector() { st.inspId = null; insp.hidden = true; insp.replaceChildren(); root.classList.remove('fg--insp'); }
+  let inspSeq = 0;
+  function openInspector(x) {
+    st.inspId = x.id;
+    insp.hidden = false;
+    root.classList.add('fg--insp');
+    const my = ++inspSeq;
+    const list = st.list ?? visible();
+    const i = list.findIndex((y) => y.id === x.id);
+    const stx = st.status[x.id] ?? st.status[String(x.id)];
+    const set = setsOf().find((z) => String(z.id) === String(x.set_id)) ?? null;
+    const big = el('button.btn.btn--small', { type: 'button', title: 'Grosse Vorschau (Leertaste)' }, 'Gross');
+    big.addEventListener('click', () => openLightbox(list, i));
+    const review = el('button.btn.btn--small.btn--primary', { type: 'button', hidden: geminiOn === false }, 'Prüfen ▾');
+    review.addEventListener('click', () => openMenu(review, [
+      geminiOn === false ? null : ['Diese Folie mit Gemini prüfen', () => { st.sel = new Set([x.id]); startReview('gemini'); }],
+      ['Personen einladen', () => { st.sel = new Set([x.id]); startReview('people'); }],
+    ]));
+    const more = el('button.btn.btn--small', { type: 'button', 'aria-label': 'Aktionen für diese Folie' }, '⋯');
+    more.addEventListener('click', () => openMenu(more, slideActions(x, set)));
+    const closeB = el('button.btn.btn--ghost.btn--small', { type: 'button', 'aria-label': 'Inspector schliessen (Esc)' }, '✕');
+    closeB.addEventListener('click', () => { closeInspector(); drawGrid(); });
+    const img = el('img.fg-insp__img', { src: x.preview ?? '', alt: x.title ?? '' });
+    img.addEventListener('click', () => openLightbox(list, i, { full: true }));
+    const versions = el('div.fg-insp__versions', el('span.small.muted', 'Versionen werden geladen …'));
+    insp.replaceChildren(
+      el('div.fg-insp__bar', el('span.small.muted', `${i + 1} von ${list.length} · #${x.id}`), el('span.fg-tools__grow'), big, review, more, closeB),
+        el('div.fg-insp__body',
+        img,
+        el('h3.fg-insp__title', x.title || x.slug),
+        lockLineEl(x, 'fg-insp__lock'),
+        stx?.stage ? el('div.fg-insp__stage', stageChip(stx, { long: true }), el('p.small.muted', stageWhy(stx))) : null,
+        versions,
+        el('div.fg-insp__panel', slidePanel(x.id, ctx, () => { loadProject(); }, () => {})),
+        dl([['Kennung', refWithCopy(ctx, `${x.slug}`, `${st.project}/${set?.slug ?? 'main'}/${x.slug}`)], ['Foliensatz', set ? setName(set) : null],
+          ['Art', KIND[x.kind] ?? x.kind], ['Stand', x.updated_at ? fmt.dateTime(x.updated_at.replace(' ', 'T')) : null],
+          ['Sichtbarkeit', VIS[x.visibility] ?? x.visibility], x.locked ? ['Sperre', `gesperrt seit ${lockWhen(x.locked)}`] : null].filter(Boolean)),
+        el('p.small.muted.fg-insp__keys', 'Klick aufs Bild oder F: Vollbild · J/K oder ↑↓ nächste · X markieren · Leertaste gross · C Versionen vergleichen · Esc schliessen')));
+    api(`/${x.id}`).then((d) => {
+      if (my !== inspSeq) return;
+      const vs = arr(d.versions);
+      const decks = [...new Set(arr(d.decks).map((k) => k.deck))];
+      const verified = stx?.verified_version ?? null;
+      let cmp = false;
+      const cur = vs.find((v) => v.n === x.version) ?? vs[vs.length - 1];
+      let pick = verified && vs.find((v) => v.n === verified.version) ? vs.find((v) => v.n === verified.version) : (vs.length > 1 ? vs[vs.length - 2] : null);
+      const area = el('div');
+      const draw = () => {
+        const strip = el('div.fg-insp__vstrip', vs.slice(-8).map((v) => {
+          const isVer = verified && v.n === verified.version;
+          const bt = el('button.fg-insp__v', { type: 'button', 'aria-pressed': String(v === (cmp ? pick : cur)), class: `fg-insp__v${isVer ? ' is-verified' : ''}${v === cur ? ' is-cur' : ''}`,
+            title: `Version ${v.n}${v.created_at ? ` · ${v.created_at}` : ''}${isVer ? ' · geprüft' : ''}` }, `v${v.n}${isVer ? ' ✓' : ''}`);
+          bt.addEventListener('click', () => { pick = v; cmp = v !== cur; draw(); });
+          return bt;
+        }));
+        const cmpB = vs.length > 1 ? el('button.btn.btn--ghost.btn--small', { type: 'button' }, cmp ? 'Vergleich schliessen' : 'Vergleichen (C)') : null;
+        cmpB?.addEventListener('click', () => { cmp = !cmp; if (cmp && !pick) pick = vs[vs.length - 2]; draw(); });
+        area.replaceChildren(el('div.fg-insp__vhead', el('span.label', `Versionen (${vs.length})`), strip, cmpB ?? ''),
+          cmp && pick ? el('div.fg-insp__cmp',
+            el('figure', el('img', { src: pick.urls?.preview ?? '', alt: `Version ${pick.n}` }), el('figcaption', `v${pick.n}${verified && pick.n === verified.version ? ' · geprüft' : ''}${pick.created_at ? ` · ${fmt.dateTime(pick.created_at.replace(' ', 'T'))}` : ''}`)),
+            el('figure', el('img', { src: cur?.urls?.preview ?? x.preview ?? '', alt: `Version ${cur?.n}` }), el('figcaption', `v${cur?.n} · aktuell${cur?.created_at ? ` · ${fmt.dateTime(cur.created_at.replace(' ', 'T'))}` : ''}`))) : '',
+          decks.length ? el('p.small', el('strong', 'In Decks: '), decks.join(' · ')) : '');
+      };
+      insp.compare = () => { if (vs.length > 1) { cmp = !cmp; if (cmp && !pick) pick = vs[vs.length - 2]; draw(); } };
+      draw();
+      versions.replaceChildren(area);
+    }).catch(() => { if (my === inspSeq) versions.replaceChildren(el('span.small.muted', 'Versionen nicht ladbar.')); });
+  }
+  /** Menü ⋯ einer Folie: Aktionen der Ebene Folie, Gefährliches zuletzt. */
+  function slideActions(x, set) {
+    const l = x.locked;
+    return [
+      ['Grosse Vorschau', () => openLightbox(st.list ?? visible(), Math.max(0, (st.list ?? []).findIndex((y) => y.id === x.id)))],
+      [x.favorite ? 'Favorit entfernen' : 'Als Favorit markieren', async () => {
+        try { await api('', { refs: [String(x.id)], on: !x.favorite }, '/api/favorites'); favSync(x.id, !x.favorite); drawTools(); drawGrid(); openInspector(x); }
+        catch (e) { ctx.toast(`Nicht gespeichert: ${e.message}`, 5000); }
+      }],
+      ['Kennung kopieren', () => copyText(`${st.project}/${set?.slug ?? 'main'}/${x.slug}`).then(() => ctx.toast('Kennung kopiert.'))],
+      ['Sichtbarkeit: für alle Projekte', async () => { await api('/sharing', { id: x.id, sharing: 'shared' }); ctx.toast('Gespeichert.'); loadProject(); }],
+      ['Sichtbarkeit: nur im Projekt', async () => { await api('/sharing', { id: x.id, sharing: 'project' }); ctx.toast('Gespeichert.'); loadProject(); }],
+      l?.target === 'set' ? null : [l ? 'Folie entsperren …' : 'Folie sperren', async () => { if (await toggleLock(ctx, { id: x.id, slug: x.slug, locked: !!l, what: 'Folie' })) loadProject(); }],
+      ['—'],
+      ['Verschieben …', () => moveSlides([x.id], 'Folie')],
+      ['Archivieren', () => archiveSlides([x.id]), true],
+      ['In den Papierkorb', () => trashSlides([x.id], x.title || x.slug), true],
+    ];
+  }
+
+  /** Tastatur (0.3): J/K bewegen, X markieren, Umschalt+J/K erweitern, ⌘A alle, Esc, Leertaste/Enter gross, I Inspector,
+   *  T Raster/Tabelle, 1–3 Dichte, G Gemini, P Personen, S Favorit, M Verschieben, C Versionen vergleichen, / Filter. */
+  const onKey = (e) => {
+    if (!st.data || document.querySelector('dialog[open]') || e.target.closest?.('input, textarea, select, [contenteditable]')) return;
+    if (e.altKey) return;
+    const list = st.list ?? [];
+    const k = e.key;
+    if ((e.metaKey || e.ctrlKey) && k.toLowerCase() === 'a') { e.preventDefault(); list.forEach((x) => st.sel.add(x.id)); saveSel(); drawGrid(); return; }
+    if (e.metaKey || e.ctrlKey) return;
+    const cur = st.focus ?? -1;
+    const step = st.view === 'grid' ? 1 : 1;
+    if (k === 'j' || k === 'J' || k === 'ArrowDown' || (k === 'ArrowRight' && st.view === 'grid')) {
+      e.preventDefault(); const n = Math.min(list.length - 1, cur + step);
+      if (e.shiftKey && list[n]) { st.sel.add(list[n].id); if (list[cur]) st.sel.add(list[cur].id); saveSel(); drawGrid(); }
+      focusSlide(n);
+    } else if (k === 'k' || k === 'K' || k === 'ArrowUp' || (k === 'ArrowLeft' && st.view === 'grid')) {
+      e.preventDefault(); const n = Math.max(0, cur - step);
+      if (e.shiftKey && list[n]) { st.sel.add(list[n].id); if (list[cur]) st.sel.add(list[cur].id); saveSel(); drawGrid(); }
+      focusSlide(n);
+    } else if (k === 'x' && list[cur]) {
+      e.preventDefault(); const id = list[cur].id;
+      if (st.sel.has(id)) st.sel.delete(id); else st.sel.add(id);
+      saveSel(); drawGrid(); focusSlide(cur);
+    } else if (k === 'Escape') {
+      if (st.inspId != null) { closeInspector(); drawGrid(); } else if (st.sel.size) { st.sel.clear(); saveSel(); drawGrid(); }
+    } else if ((k === ' ' || k === 'Enter') && list[cur]) { e.preventDefault(); openLightbox(list, cur); }
+    else if ((k === 'f' || k === 'F') && list[cur >= 0 ? cur : 0]) { e.preventDefault(); openLightbox(list, cur >= 0 ? cur : 0, { full: true }); }
+    else if (k === 'i' && list[cur >= 0 ? cur : 0]) { if (st.inspId != null) { closeInspector(); drawGrid(); } else focusSlide(cur >= 0 ? cur : 0, true); }
+    else if (k === 't') setView(st.view === 'grid' ? 'table' : 'grid');
+    else if (k === '1' || k === '2' || k === '3') { setDensity(['S', 'M', 'L'][Number(k) - 1]); drawTools(); drawGrid(); }
+    else if (k === 'g' && st.sel.size && geminiOn !== false) startReview('gemini');
+    else if (k === 'p' && st.sel.size) startReview('people');
+    else if (k === 's' && st.sel.size) favSelection();
+    else if (k === 'm' && st.sel.size) moveSlides([...st.sel], `${fmt.int(st.sel.size)} Folien`);
+    else if (k === 'c' && insp.compare) insp.compare();
+    else if (k === '/') { e.preventDefault(); tools.querySelector('.fg-search')?.focus(); }
+  };
+  document.addEventListener('keydown', onKey);
+
+  /** Daten des Projekts (Tabellen, Dokumente wie Interview-Transkripte, Texte mit Fassungen) – unter den Folien, nur wenn es welche gibt. */
+  function dataSection() {
+    const ds = arr(st.data?.datasets);
+    if (!ds.length) return null;
+    const amount = (d) => (d.icon === 'table' ? (d.holding === 'reference' ? 'Referenz' : `${fmt.int(d.rows ?? 0)} Zeilen${(d.tables ?? 0) > 1 ? ` · ${fmt.int(d.tables)} Tabellen` : ''}`)
+      : d.icon === 'text' ? `${d.version > 1 ? `${fmt.int(d.version)} Fassungen` : '1 Fassung'}`
+        : `${fmt.int(d.documents_n ?? 0)} ${(d.documents_n ?? 0) === 1 ? 'Dokument' : 'Dokumente'}`);
+    const rows = ds.map((d) => el('li.fg-data__row',
+      el('a.fg-data__link', { href: `#daten?d=${encodeURIComponent(d.slug ?? d.id)}&p=${encodeURIComponent(st.project)}` },
+        icon(DATA_ICON[d.icon] ?? 'ic-table', 'fg-data__icon'), el('span.fg-data__title', d.title)),
+      el('span.small.muted.fg-data__meta', kids(DATA_KIND[d.icon] ?? 'Daten', amount(d), d.status === 'new' ? 'wird beschrieben' : null).join(' · ')),
+      d.visibility === 'internal' ? badge('intern') : null));
+    return el('section.fg-data', { 'aria-labelledby': 'fg-data-h' },
+      el('h2.fg-data__head', { id: 'fg-data-h' }, 'Daten', el('span.small.muted', ` ${fmt.int(ds.length)}`)),
+      el('ul.fg-data__list', { role: 'list' }, rows));
   }
 
   /* ------------------------------------------------------------ Grossansicht */
-  function openLightbox(list, start) {
+  function openLightbox(list, start, { full = false } = {}) {
     document.querySelector('dialog.fg-lightbox')?.remove();
     let i = start;
     const dlg = el('dialog.fg-lightbox', { 'aria-label': 'Folie gross' });
@@ -605,63 +941,25 @@ export function render(root, ctx) {
       }));
     };
     const fs = fullscreenToggle(dlg, 'fg-lightbox--full');
-    const frame = el('div.fg-lb__frame', img, shapesSvg, shapesBox);
+    const num = el('span.fg-lb__num', { 'aria-hidden': 'true' });    // eindeutige Folien-ID, auch im Vollbild (Foliendurchsprache)
+    const frame = el('div.fg-lb__frame', img, shapesSvg, shapesBox, num);
     fs.corner(frame, img);
     dlg.append(el('div.fg-lb', el('div.fg-lb__bar', prev, pos, next, el('span.fg-tools__grow'), fs, close),
       el('div.fg-lb__main', el('div.fg-lb__stage', frame), side)));
     let seq = 0;
     let changed = false;
 
-    /** Sperre der Folie: eigene Sperre umschaltbar; eine Sperre des Foliensatzes nur in dessen Einstellungen. */
-    function lockBlock(x) {
-      const l = x.locked;
-      const bySet = l?.target === 'set';
-      const btn = bySet ? null : el('button.btn', { type: 'button' }, icon('ic-lock', 'fg-lock__icon'), l ? 'Folie entsperren …' : 'Folie sperren');
-      btn?.addEventListener('click', async () => {
-        if (await toggleLock(ctx, { id: x.id, slug: x.slug, locked: !!l, what: 'Folie' })) {
-          changed = true;
-          const r = await api(`?project=${encodeURIComponent(st.project)}${st.set ? `&set=${st.set}` : ''}`).catch(() => null);
-          const nx = arr(r?.exhibits).find((y) => y.id === x.id);
-          x.locked = nx?.locked ?? null;
-          show();
-        }
-      });
-      return el('div.fg-lb__share', el('span.label', 'Sperre'),
-        el('p.small', l ? icon('ic-lock', 'fg-lock__icon') : null, l
-          ? ` Gesperrt seit ${lockWhen(l)}${bySet ? ' (mit dem Foliensatz – entsperren in dessen Einstellungen)' : ''}${l.note ? ` · ${l.note}` : ''}`
-          : 'Nicht gesperrt.'), btn);
-    }
-
-    /** Verschieben in einen anderen Foliensatz, Löschen (Papierkorb). */
-    function moveBlock(x) {
-      const mv = el('button.btn', { type: 'button' }, 'Verschieben …');
-      mv.addEventListener('click', () => moveSlides([x.id], 'Folie'));
-      const arc = el('button.btn', { type: 'button', title: 'Auffindbar, aber nicht mehr im Projekt gelistet' }, icon('ic-archive', 'fg-lock__icon'), 'Archivieren');
-      arc.addEventListener('click', () => archiveSlides([x.id]));
-      const del = el('button.btn', { type: 'button' }, icon('ic-trash', 'fg-lock__icon'), 'Löschen');
-      del.addEventListener('click', () => trashSlides([x.id], x.title || x.slug));
-      return el('div.fg-lb__share', el('span.label', 'Verschieben, archivieren, löschen'), el('div.row.fg-mv', mv, arc, del));
-    }
-
     function show() {
       const x = list[i];
       const my = ++seq;
       pos.textContent = `${i + 1} / ${list.length}`;
+      num.textContent = `#${x.id}`;
+      num.title = `Folien-ID ${x.id} – eindeutig in Fundus (Suche: #${x.id})`;
       prev.disabled = i === 0; next.disabled = i === list.length - 1;
       img.src = withSrc(x.png) ?? x.preview ?? '';
       shownVersion = x.version; shapes = []; drawShapes();
       img.alt = x.title ?? x.slug;
       const set = setsOf().find((s) => String(s.id) === String(x.set_id)) ?? null;
-      const inherit = set ? 'wie Foliensatz' : 'wie Projekt';
-      const visLine = el('p.small.fg-lb__vis', mark(x.visibility === 'internal' ? 'warn' : 'ok'), ` Jetzt: ${VIS[x.visibility] ?? x.visibility}${x.sharing ? ' (eigene Einstellung)' : ''}`);
-      const ctl = sharingControl(x.sharing, inherit, async (v) => {
-        try {
-          const r = await api('/sharing', { id: x.id, sharing: v });
-          x.sharing = v === 'inherit' ? null : v; x.visibility = r.visibility; changed = true;
-          visLine.replaceChildren(mark(x.visibility === 'internal' ? 'warn' : 'ok'), ` Jetzt: ${VIS[x.visibility] ?? x.visibility}${x.sharing ? ' (eigene Einstellung)' : ''}`);
-          ctx.toast('Sichtbarkeit der Folie gespeichert.');
-        } catch (e) { ctx.toast(`Nicht gespeichert: ${e.message}`, 5000); throw e; }
-      }, 'Sichtbarkeit der Folie');
       const links = el('div.row.fg-lb__links');
       /** Knöpfe PNG/HTML/Skript für die angezeigte Version (urls: {png, html, script}). */
       const drawLinks = (u) => links.replaceChildren(...kids(
@@ -674,12 +972,11 @@ export function render(root, ctx) {
         stx?.stage ? el('div.fg-lb__stage-info', stageChip(stx, { long: true }), el('p.small.muted.fg-lb__why', stageWhy(stx))) : null,
         x.eyebrow ? el('span.label', x.eyebrow) : null,
         el('h3.fg-lb__title', x.title || x.slug),
+        lockLineEl(x, 'fg-lb__lock'),
         el('div.row.fv-lb', favButton(x, ctx, (on) => { favSync(x.id, on); changed = true; drawTools(); }, 'btn')),
         tags(x, false),
         x.so_what ? el('p.secondary.fg-lb__sowhat', x.so_what) : null,
-        el('div.fg-lb__share', el('span.label', 'Sichtbarkeit für andere Projekte'), ctl.el, visLine),
-        lockBlock(x),
-        moveBlock(x),
+        el('p.small.muted', 'Sichtbarkeit, Sperre, Verschieben und Löschen: im Menü ⋯ der Folie (Inspector).'),
         dl([['Kennung', refWithCopy(ctx, `${x.slug} (#${x.id})`, `${st.project}/${set?.slug ?? 'main'}/${x.slug}`)], ['Foliensatz', set ? set.title || set.slug : null], ['Version', isNum(x.version) ? `${x.version} von ${x.versions}${isNum(x.current) ? ` (in diesem Deck; aktuell: ${x.current})` : ''}` : null],
           ['Stand', x.updated_at ? fmt.dateTime(x.updated_at.replace(' ', 'T')) : null], ['Grafiktypen', x.chart_types ?? null],
           ['Status', STATUS[x.status] ?? x.status ?? null], ['Format', x.size ?? null]]),
@@ -743,12 +1040,30 @@ export function render(root, ctx) {
     dlg.showModal();
     show();
     close.focus();
+    if (full) fs.toggle();      // Klick auf das Folienbild: gleich ganzer Bildschirm
   }
 
-  return () => { alive = false; document.querySelector('dialog.fg-lightbox')?.remove(); settingsDlg.remove(); };
+  // neue Sortierung in der Seitenleiste: Foliensätze sofort in derselben Reihenfolge zeigen
+  const onSort = (e) => { if (st.overview) { st.overview.project_sort = e.detail; if (st.project) drawTools(); } };
+  window.addEventListener('fundus:project-sort', onSort);
+  return () => { alive = false; window.removeEventListener('fundus:project-sort', onSort); document.removeEventListener('keydown', onKey); document.querySelector('dialog.fg-lightbox')?.remove(); settingsDlg.remove(); };
 }
 
-/* Grösse der Kacheln (Regler wie in PowerPoint), je Browser gemerkt */
+/* Grösse der Kacheln bzw. Zeilen (Dichte S/M/L), je Browser gemerkt */
+const DENS_PX = { S: 170, M: 250, L: 420 };
+
+/** Sperre als Zeile: tone 'other' | 'mine' | 'expired' – Inspektor, Grossansicht (u. a.). */
+function lockLineEl(x, cls) {
+  const i = lockInfo(x);
+  if (!i) return null;
+  const tone = i.expired ? 'expired' : i.mine ? 'mine' : 'other';
+  return el('div.fg-lockline', { class: `${cls} ${cls}--${tone}`,
+    title: i.expired ? 'Abgelaufene Sperre – freigeben über das Folienmenü oder die Kachel' : i.mine ? 'Deine Sperre' : `Gehalten von ${vorname(i.email)}` },
+    lockLine(x));
+}
+function densityNow() { const px = tileSize(); return px <= 200 ? 'S' : px >= 380 ? 'L' : 'M'; }
+function setDensity(v) { setTileSize(DENS_PX[v] ?? 250); document.documentElement.dataset.rows = v; }
+const STAGE_SHORT = { conf: 'bestätigt', ok: 'geprüft', old: 'geändert', open: 'offen', dec: 'Entscheidung', un: 'ungeprüft', nosrc: 'ohne Quelle', na: 'kein Prüfbedarf' };
 const ZOOM_KEY = 'fundus-tile-size';
 function tileSize() { try { return Number(localStorage.getItem(ZOOM_KEY)) || 250; } catch { return 250; } }
 function applyTileSize(px = tileSize()) {
@@ -757,8 +1072,10 @@ function applyTileSize(px = tileSize()) {
 }
 function setTileSize(px) { try { localStorage.setItem(ZOOM_KEY, String(px)); } catch { /* privat */ } applyTileSize(px); }
 
-function tile(x, open, { selected = false, open: fb = null, status = null, onToggle, ctx = null, onFav } = {}) {
-  const t = el('button.fg-tile', { type: 'button', 'aria-label': `${KIND[x.kind] ?? x.kind}: ${x.title ?? x.slug}` });
+function tile(x, open, { selected = false, focused = false, open: fb = null, status = null, onToggle, ctx = null, onFav, onBig, onReleaseExpired } = {}) {
+  const lock = lockInfo(x);
+  const lockCls = lock ? (lock.expired ? 'tile--locked-expired' : lock.mine ? 'tile--locked-mine' : 'tile--locked-other') : '';
+  const t = el(`button.fg-tile${lockCls ? `.${lockCls}` : ''}`, { type: 'button', 'aria-label': `${KIND[x.kind] ?? x.kind}: ${x.title ?? x.slug}` });
   const fig = el('span.fg-tile__img');
   if (x.preview) fig.append(el('img', { src: x.preview, alt: '', loading: 'lazy', decoding: 'async', width: 640, height: 360 }));
   else fig.append(el('span.small.muted', 'keine Vorschau'));
@@ -767,14 +1084,31 @@ function tile(x, open, { selected = false, open: fb = null, status = null, onTog
   t.append(el('span.fg-tile__title', { title: x.title ?? x.slug }, x.title || x.slug));
   t.append(tags(x, true));
   t.addEventListener('click', open);
+  if (onBig) {        // Klick auf das Bild: Folie gleich im Vollbild; Klick auf Titel/Angaben: Inspector
+    fig.title = 'Folie im Vollbild (F)';
+    fig.addEventListener('click', (e) => { e.stopPropagation(); onBig(); });
+  }
   const box = el('input.fg-check__box', { type: 'checkbox', checked: selected, 'aria-label': `${x.title ?? x.slug} markieren` });
   box.addEventListener('click', (e) => { onToggle?.(box.checked, e.shiftKey); });
-  return el('div.fg-tile-wrap', { role: 'listitem', class: selected ? 'fg-tile-wrap fg-tile-wrap--sel' : 'fg-tile-wrap' },
+  const wrap = el('div.fg-tile-wrap', { role: 'listitem',
+    class: `fg-tile-wrap${selected ? ' fg-tile-wrap--sel' : ''}${focused ? ' is-focus' : ''}${lock ? ' fg-tile-wrap--locked' : ''}` },
     t, tileSymbols(x, status), favButton(x, ctx, onFav), el('label.fg-check', { title: 'Für eine Prüfung markieren' }, box));
+  if (lock) {
+    const tone = lock.expired ? 'expired' : lock.mine ? 'mine' : 'other';
+    const b = lock.expired
+      ? el('button.fg-lock-badge.fg-lock-badge--expired', { type: 'button', title: 'Abgelaufene Sperre lösen – jetzt freigegeben (nur abgelaufene)', 'aria-label': 'Abgelaufene Sperre lösen' }, '🔒 abgelaufen – lösen')
+      : el(`span.fg-lock-badge.fg-lock-badge--${tone}`, { title: lock.mine ? 'Deine Sperre – Auschecken/Einchecken/Lösen über das Folienmenü' : `Gehalten von ${vorname(lock.email)} – seit ${lock.since}` }, lockBadgeText(x));
+    if (lock.expired) b.addEventListener('click', (e) => { e.stopPropagation(); onReleaseExpired?.(x); });
+    wrap.append(b);
+  }
+  if (x.team?.new_from) wrap.append(el('span.tile__new', { title: `Neue Version von ${vorname(x.team.new_from)} – siehe Abgleich` }, `● neu von ${vorname(x.team.new_from)}`));
+  return wrap;
 }
 function tags(x, compact) {
   const row = el('span.fg-tags');
   row.append(badge(KIND[x.kind] ?? x.kind, 'outline'));
+  if (x.team?.state === 'draft') row.append(badge('Entwurf', 'muted'));
+  else if (x.team?.state === 'conflict') row.append(badge('Konflikt', 'muted'));
   if (x.otherSet) row.append(el('span.fg-tag', { title: `Diese Folie gehört zum Foliensatz ${x.otherSet}; das Deck verwendet sie.` }, `aus ${x.otherSet}`));
   if (isNum(x.versions) && x.versions > 1) row.append(el('span.fg-tag', { title: `${x.versions} Versionen` }, `v${x.version ?? x.versions} von ${x.versions}`));
   const d = DENSITY[x.density];

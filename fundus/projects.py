@@ -2,6 +2,8 @@
 tags, origin, exhibits and slide sets; the title is only what people see (portal, listings)."""
 from __future__ import annotations
 
+import json
+
 from .store import Store, slug as _slug
 
 TITLE_MAX = 120
@@ -13,11 +15,12 @@ def titles(store: Store) -> dict[str, str]:
 
 
 def known(store: Store) -> list[str]:
-    """Every project slug Fundus knows: slide sets, exhibits, project tags, import origins and named projects."""
+    """Every project slug Fundus knows: slide sets, exhibits, project tags, import origins, named projects and projects
+    with assigned datasets (fundus.project_data)."""
     rows = store.db.execute(
         "SELECT project FROM exhibit_set UNION SELECT project FROM exhibit UNION "
         "SELECT value FROM tag WHERE facet = 'project' UNION SELECT project FROM origin WHERE project IS NOT NULL "
-        "UNION SELECT slug FROM project").fetchall()
+        "UNION SELECT slug FROM project UNION SELECT project FROM project_dataset").fetchall()
     return sorted({r[0] for r in rows if r[0] and r[0] != "_trash"})   # _trash: the hidden trash project (fundus.trash)
 
 
@@ -66,6 +69,67 @@ def set_sort(store: Store, sort: str, actor: str = "cli") -> dict:
         if sort != old:
             store.log("portal", "project_sort", "update", {"project_sort": {"old": old, "new": sort}})
     return {"project_sort": sort}
+
+
+# Pinned projects at the top of the portal's sidebar (0.3), one list for every device, stored in meta as JSON
+PINS_KEY = "portal:project_pins"
+MAX_PINS = 12
+
+
+def get_pins(store: Store) -> list[str]:
+    r = store.db.execute("SELECT value FROM meta WHERE key = ?", (PINS_KEY,)).fetchone()
+    try:
+        v = json.loads(r[0]) if r else []
+    except (TypeError, ValueError):
+        v = []
+    return [str(x) for x in v if isinstance(x, str)][:MAX_PINS]
+
+
+def set_pins(store: Store, pins: list, actor: str = "cli") -> dict:
+    if not isinstance(pins, list) or not all(isinstance(x, str) for x in pins):
+        raise ValueError("project_pins: list of project ids")
+    known_ = set(known(store))
+    clean = list(dict.fromkeys(p for p in pins if p in known_))[:MAX_PINS]
+    old = get_pins(store)
+    with store.batch(actor):
+        store.db.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (PINS_KEY, json.dumps(clean)))
+        if clean != old:
+            store.log("portal", "project_pins", "update", {"project_pins": {"old": old, "new": clean}})
+    return {"project_pins": clean}
+
+
+# Favourite slide sets (0.3): shown at the top of the sidebar and of the iPhone app; one list for every device
+FAV_SETS_KEY = "portal:set_favorites"
+
+
+def get_set_favorites(store: Store) -> list[int]:
+    r = store.db.execute("SELECT value FROM meta WHERE key = ?", (FAV_SETS_KEY,)).fetchone()
+    try:
+        v = json.loads(r[0]) if r else []
+    except (TypeError, ValueError):
+        v = []
+    ids = [int(x) for x in v if isinstance(x, int) or (isinstance(x, str) and x.isdigit())]
+    alive = {row[0] for row in store.db.execute("SELECT id FROM exhibit_set")} if ids else set()
+    return [i for i in ids if i in alive]
+
+
+def set_set_favorites(store: Store, ids: list, actor: str = "cli") -> dict:
+    if not isinstance(ids, list):
+        raise ValueError("set_favorites: list of slide set ids")
+    want = []
+    for x in ids:
+        try:
+            want.append(int(x))
+        except (TypeError, ValueError):
+            raise ValueError(f"set_favorites: '{x}' is not a slide set id") from None
+    known_ = {row[0] for row in store.db.execute("SELECT id FROM exhibit_set")}
+    clean = list(dict.fromkeys(i for i in want if i in known_))[:50]
+    old = get_set_favorites(store)
+    with store.batch(actor):
+        store.db.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (FAV_SETS_KEY, json.dumps(clean)))
+        if clean != old:
+            store.log("portal", "set_favorites", "update", {"set_favorites": {"old": old, "new": clean}})
+    return {"set_favorites": clean}
 
 
 def created(store: Store) -> dict[str, str]:

@@ -48,7 +48,11 @@ ACTOR = "entities"
 
 # endpoint, API style, text model and context come from fundus.config (llm_url, llm_api, llm_model_text, llm_num_ctx);
 # FUNDUS_ENTITY_MODEL still overrides the model for the entity enrichment
-LLM_MODEL = os.environ.get("FUNDUS_ENTITY_MODEL") or _llmcfg.settings()["model_text"]
+def llm_model() -> str:
+    """The entity model, read at call time so a config change reaches the running server."""
+    return os.environ.get("FUNDUS_ENTITY_MODEL") or _llmcfg.settings()["model_text"]
+
+
 LLM_KEEP_ALIVE = os.environ.get("FUNDUS_ENTITY_KEEP_ALIVE", "24h")   # do not shorten the keep-alive of a shared model
 LLM_NUM_CTX = _llmcfg.settings()["num_ctx"]   # the context of the warm shared instance (a different one loads a second copy)
 LLM_BATCH = 20
@@ -803,7 +807,7 @@ def _llm_input(store: Store, eid: int) -> dict:
 
 def _cache_key(inp: dict) -> str:
     version = hashlib.sha1(PROMPT.encode()).hexdigest()[:8]     # a changed prompt asks the LLM again
-    return json.dumps([LLM_MODEL, version, inp.get("name"), inp.get("from"), inp.get("context")], ensure_ascii=False)
+    return json.dumps([llm_model(), version, inp.get("name"), inp.get("from"), inp.get("context")], ensure_ascii=False)
 
 
 def enrich(store: Store, llm=None, limit_batches: int | None = None, batch_size: int = LLM_BATCH, progress=None) -> dict:

@@ -77,14 +77,22 @@ service cloud.firestore {
     function pubKeys(d) {
       return b64(d.box_pk, 64) && b64(d.sign_pk, 64) && b64(d.fingerprint, 120);
     }
+    // post-quantum keys (0.3.5, fundus/pq_crypto.py): ML-KEM-768 (1184 B) and ML-DSA-65 (1952 B) public keys, the binding
+    // signed with the classic Ed25519 key, the version-2 fingerprint; all optional (accounts from before 0.3.5)
+    function pqKeys(d) {
+      return (!('kem_pk' in d) || b64(d.kem_pk, 1700)) && (!('dsa_pk' in d) || b64(d.dsa_pk, 2700))
+        && (!('pq_binding' in d) || b64(d.pq_binding, 6000)) && (!('fingerprint_pq' in d) || b64(d.fingerprint_pq, 120));
+    }
     // own account record: public keys, private keys wrapped with the password key and the recovery key, kdf parameters
     match /cloud_users/{uid} {
       allow get, delete: if pw() && request.auth.uid == uid;
       allow create, update: if pw() && request.auth.uid == uid
         && request.resource.data.keys().hasOnly(['email', 'box_pk', 'sign_pk', 'fingerprint', 'wrapped_pw', 'wrapped_recovery',
-                                                 'kdf', 'created', 'app'])
+                                                 'kdf', 'created', 'app', 'kem_pk', 'dsa_pk', 'pq_binding', 'fingerprint_pq',
+                                                 'wrapped_pq'])
         && request.resource.data.email == request.auth.token.email
-        && pubKeys(request.resource.data)
+        && pubKeys(request.resource.data) && pqKeys(request.resource.data)
+        && (!('wrapped_pq' in request.resource.data) || b64(request.resource.data.wrapped_pq, 1000))
         && b64(request.resource.data.wrapped_pw, 1000) && b64(request.resource.data.wrapped_recovery, 1000)
         && request.resource.data.kdf is map;
     }
@@ -93,10 +101,11 @@ service cloud.firestore {
       allow get: if pw();
       allow create, update: if pw()
         && h == hashing.sha256(request.auth.token.email.lower()).toHexString().lower()
-        && request.resource.data.keys().hasOnly(['uid', 'box_pk', 'sign_pk', 'fingerprint', 'updated'])
+        && request.resource.data.keys().hasOnly(['uid', 'box_pk', 'sign_pk', 'fingerprint', 'updated', 'kem_pk', 'dsa_pk',
+                                                 'pq_binding', 'fingerprint_pq'])
         && request.resource.data.uid == request.auth.uid
         && (resource == null || resource.data.uid == request.auth.uid)
-        && pubKeys(request.resource.data);
+        && pubKeys(request.resource.data) && pqKeys(request.resource.data);
       allow delete: if pw() && resource.data.uid == request.auth.uid;
     }
     // mailbox: one document per package; readable by sender and recipients; recipients may only add their own pickup
@@ -111,7 +120,7 @@ service cloud.firestore {
         && request.resource.data.to_uids is list && request.resource.data.to_uids.size() >= 1
         && request.resource.data.to_uids.size() <= 20
         && request.resource.data.path == 'cloud_packages/' + p + '.bin'
-        && request.resource.data.size is int && request.resource.data.size <= 524288000
+        && request.resource.data.size is int && request.resource.data.size <= 2147483648
         && request.resource.data.created is timestamp && request.resource.data.expires is timestamp
         && request.resource.data.expires <= request.time + duration.value(31, 'd')
         && request.resource.data.sealed is map && request.resource.data.sealed.size() == request.resource.data.to_uids.size()
@@ -126,6 +135,144 @@ service cloud.firestore {
           && request.resource.data.picked_up.diff(resource.data.picked_up).affectedKeys().hasOnly([request.auth.uid])
           && request.resource.data.picked_up[request.auth.uid] is timestamp));
       allow delete: if pw() && resource.data.from_uid == request.auth.uid;
+    }
+
+    // ---------------------------------------------------------------- Shared projects (0.3.5, fundus/team.py)
+    // Firebase sees opaque ids, encrypted contents and the lock state only (docs/v0.3.5/CONCEPT.md §5). Members are listed
+    // in cloud_teams/{t}.members; only the owner changes members and epochs; an invitee may add only itself while its
+    // invitation is open; one person locks an item at a time; check-in raises the version by exactly 1 and frees the lock.
+    function team(t) { return get(/databases/$(database)/documents/cloud_teams/$(t)).data; }
+    function isMember(t) { return pw() && request.auth.uid in team(t).members; }
+    function inv(t, u) { return get(/databases/$(database)/documents/cloud_team_invites/$(t + '_' + u)).data; }
+    function soon(ts) {       // client time within 5 minutes of the server time
+      return ts is timestamp && ts > request.time - duration.value(5, 'm') && ts < request.time + duration.value(5, 'm');
+    }
+    function lockOk(l) {      // a new lock in the caller's name, at most 2 hours ahead
+      return l is map && l.keys().hasOnly(['uid', 'email', 'since', 'expires']) && l.uid == request.auth.uid
+        && l.expires is timestamp && l.expires > request.time && l.expires <= request.time + duration.value(125, 'm');
+    }
+    function lockFree(t, l) { return l == null || l.expires < request.time || !(l.uid in team(t).members); }
+    function headOk(t, h, v) {
+      return h is map && h.keys().hasOnly(['version', 'path', 'size', 'epoch', 'author_uid', 'at', 'sig', 'kind'])
+        && h.version == v && h.author_uid == request.auth.uid && h.epoch == team(t).epoch
+        && h.size is int && h.size <= 52428800 && b64(h.sig, 12000) && b64(h.path, 300) && soon(h.at);
+    }
+    function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
+
+    match /cloud_teams/{t} {
+      allow get: if isMember(t)
+        || (pw() && exists(/databases/$(database)/documents/cloud_team_invites/$(t + '_' + request.auth.uid)));
+      allow create: if pw()
+        && request.resource.data.keys().hasOnly(['owner_uid', 'members', 'epoch', 'created', 'keys', 'meta_enc', 'members_sig'])
+        && request.resource.data.owner_uid == request.auth.uid
+        && request.resource.data.members == [request.auth.uid]
+        && request.resource.data.epoch == 1
+        && request.resource.data['keys'] is map && request.resource.data['keys'].keys().hasOnly([request.auth.uid])
+        && b64(request.resource.data.meta_enc, 20000) && b64(request.resource.data.members_sig, 12000);
+      allow update: if pw() && (
+        // the owner: members, epochs (only upwards), keys, encrypted metadata, signed member list
+        (resource.data.owner_uid == request.auth.uid
+          && changed().hasOnly(['members', 'epoch', 'keys', 'meta_enc', 'members_sig'])
+          && request.resource.data.owner_uid == resource.data.owner_uid
+          && request.resource.data.epoch >= resource.data.epoch
+          && request.auth.uid in request.resource.data.members
+          && request.resource.data.members.size() <= 50)
+        // an invitee with an open invitation for the current epoch joins: adds only itself and only its own keys
+        || (!(request.auth.uid in resource.data.members)
+          && inv(t, request.auth.uid).to_uid == request.auth.uid
+          && inv(t, request.auth.uid).state == 'open'
+          && inv(t, request.auth.uid).epoch == resource.data.epoch
+          && changed().hasOnly(['members', 'keys'])
+          && request.resource.data.members == resource.data.members.concat([request.auth.uid])
+          && request.resource.data['keys'].diff(resource.data['keys']).affectedKeys().hasOnly([request.auth.uid]))
+        // a member leaves: removes only itself
+        || (request.auth.uid in resource.data.members && resource.data.owner_uid != request.auth.uid
+          && changed().hasOnly(['members'])
+          && request.resource.data.members == resource.data.members.removeAll([request.auth.uid])));
+      allow delete: if pw() && resource.data.owner_uid == request.auth.uid;
+
+      // register: one entry per slide / deck / set (CONCEPT §5); never hard-deleted by members
+      match /items/{g} {
+        allow get, list: if isMember(t);
+        allow create: if isMember(t)
+          && request.resource.data.keys().hasOnly(['kind', 'head', 'lock', 'deleted', 'meta_enc', 'created_by'])
+          && request.resource.data.kind in ['slide', 'deck', 'set']
+          && headOk(t, request.resource.data.head, 1)
+          && request.resource.data.lock == null && request.resource.data.deleted == false
+          && request.resource.data.created_by == request.auth.uid && b64(request.resource.data.meta_enc, 20000);
+        allow update: if isMember(t) && (
+          // check out: free (or expired, or held by a removed member) → locked by me
+          (changed().hasOnly(['lock']) && lockFree(t, resource.data.lock) && lockOk(request.resource.data.lock)
+            && soon(request.resource.data.lock.since))
+          // heartbeat: my lock, extended (same since)
+          || (changed().hasOnly(['lock']) && resource.data.lock != null && resource.data.lock.uid == request.auth.uid
+            && lockOk(request.resource.data.lock) && request.resource.data.lock.since == resource.data.lock.since)
+          // check in: my lock, version + 1 in the current epoch, lock freed in the same write
+          || (changed().hasOnly(['head', 'lock', 'meta_enc']) && resource.data.lock != null
+            && resource.data.lock.uid == request.auth.uid
+            && headOk(t, request.resource.data.head, resource.data.head.version + 1)
+            && request.resource.data.lock == null && b64(request.resource.data.meta_enc, 20000))
+          // release: my lock any time; an expired lock or one of a removed member by any member
+          || (changed().hasOnly(['lock']) && request.resource.data.lock == null && resource.data.lock != null
+            && (resource.data.lock.uid == request.auth.uid || lockFree(t, resource.data.lock)))
+          // delete (mark): only with my lock; the others move it to their trash
+          || (changed().hasOnly(['deleted', 'lock']) && resource.data.lock != null
+            && resource.data.lock.uid == request.auth.uid
+            && request.resource.data.deleted == true && request.resource.data.lock == null));
+        allow delete: if pw() && team(t).owner_uid == request.auth.uid;
+      }
+      // media pool and folder tree of the team (CONCEPT §11): no locks, last change wins, version + 1 per change
+      match /media/{g} {
+        allow get, list: if isMember(t);
+        allow create: if isMember(t)
+          && request.resource.data.keys().hasOnly(['kind', 'head', 'removed', 'meta_enc', 'created_by'])
+          && request.resource.data.kind == 'media' && headOk(t, request.resource.data.head, 1)
+          && request.resource.data.removed == false && request.resource.data.created_by == request.auth.uid
+          && b64(request.resource.data.meta_enc, 20000);
+        allow update: if isMember(t) && changed().hasOnly(['head', 'removed', 'meta_enc'])
+          && headOk(t, request.resource.data.head, resource.data.head.version + 1)
+          && request.resource.data.removed is bool && b64(request.resource.data.meta_enc, 20000);
+        allow delete: if pw() && team(t).owner_uid == request.auth.uid;
+      }
+      match /folders/{g} {
+        allow get, list: if isMember(t);
+        allow create: if isMember(t)
+          && request.resource.data.keys().hasOnly(['kind', 'head', 'removed', 'meta_enc', 'created_by'])
+          && request.resource.data.kind == 'folder' && headOk(t, request.resource.data.head, 1)
+          && request.resource.data.removed == false && request.resource.data.created_by == request.auth.uid
+          && b64(request.resource.data.meta_enc, 20000);
+        allow update: if isMember(t) && changed().hasOnly(['head', 'removed', 'meta_enc'])
+          && headOk(t, request.resource.data.head, resource.data.head.version + 1)
+          && request.resource.data.removed is bool && b64(request.resource.data.meta_enc, 20000);
+        allow delete: if pw() && team(t).owner_uid == request.auth.uid;
+      }
+      // events for "Heute": append-only, in the writer's own name
+      match /events/{e} {
+        allow get, list: if isMember(t);
+        allow create: if isMember(t)
+          && request.resource.data.keys().hasOnly(['kind', 'gid', 'uid', 'at', 'detail_enc'])
+          && request.resource.data.kind in ['checkin', 'lock', 'release', 'delete', 'member', 'media']
+          && request.resource.data.uid == request.auth.uid && soon(request.resource.data.at)
+          && (!('detail_enc' in request.resource.data) || b64(request.resource.data.detail_enc, 4000));
+        allow delete: if pw() && team(t).owner_uid == request.auth.uid;
+      }
+    }
+    // invitations: id = <team>_<uid>; written by the team owner, read by inviter and invitee; the invitee answers once
+    match /cloud_team_invites/{i} {
+      allow get, list: if pw() && (resource.data.to_uid == request.auth.uid || resource.data.from_uid == request.auth.uid);
+      allow create: if pw()
+        && request.resource.data.keys().hasOnly(['team', 'from_uid', 'from_email', 'to_uid', 'to_email', 'epoch', 'sealed',
+                                                 'sig', 'created', 'state'])
+        && i == request.resource.data.team + '_' + request.resource.data.to_uid
+        && team(request.resource.data.team).owner_uid == request.auth.uid
+        && request.resource.data.from_uid == request.auth.uid
+        && request.resource.data.from_email == request.auth.token.email
+        && request.resource.data.epoch == team(request.resource.data.team).epoch
+        && request.resource.data.sealed is map && request.resource.data.sealed.size() <= 100
+        && b64(request.resource.data.sig, 12000) && request.resource.data.state == 'open' && soon(request.resource.data.created);
+      allow update: if pw() && resource.data.to_uid == request.auth.uid && resource.data.state == 'open'
+        && changed().hasOnly(['state']) && request.resource.data.state in ['accepted', 'declined'];
+      allow delete: if pw() && (resource.data.from_uid == request.auth.uid || resource.data.to_uid == request.auth.uid);
     }
 
     match /{document=**} {

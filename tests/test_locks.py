@@ -169,3 +169,20 @@ def test_slides_are_frozen_while_a_review_runs(store, projects_root):
     assert locks.copy_exhibit(store, b["exhibit_id"], to_set="contoso/main")["status"] == "new_exhibit"
     store.db.execute("UPDATE review_access SET finished_at = '2026-10-27 08:00:00' WHERE review_id = ?", (r2["id"],)); store.db.commit()
     assert change((99, 1, 1))["status"] == "new_version"
+
+
+def test_listing_of_active_locks_for_the_portal(store, projects_root):
+    from test_reviews import call
+    a, b, c = deck_set(store, projects_root)
+    locks.lock(store, set_ref="contoso/praesentation-board", note="gehalten", actor="test")
+    locks.lock(store, exhibit=str(a["exhibit_id"]), actor="test")
+    items = locks.listing(store)
+    kinds = {i["target"] for i in items}
+    assert kinds == {"set", "exhibit"}
+    s = next(i for i in items if i["target"] == "set")
+    assert s["slug"] == "praesentation-board" and s["slides"] == 2 and s["note"] == "gehalten" and s["preview"]
+    m.configure(store.path)
+    code, d = call(m, m.locks_api, path="/api/locks", query=b"list=1")
+    assert code == 200 and len(d["items"]) == 2
+    code, d = call(m, m.locks_api, path="/api/locks")
+    assert "items" not in d

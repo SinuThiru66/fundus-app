@@ -8,15 +8,27 @@ service firebase.storage {
       allow list, write: if false;
     }
     // Fundus Cloud: encrypted packages cloud_packages/<id>.bin. Access follows the Firestore document cloud_packages/<id>:
-    // sender and recipients read, only the sender writes (once, at most 500 MB) and deletes. Password accounts only.
+    // sender and recipients read, only the sender writes (once, at most 2 GiB) and deletes. Password accounts only.
     match /cloud_packages/{fname} {
       function pw() { return request.auth != null && request.auth.token.firebase.sign_in_provider == 'password'; }
       function okName() { return fname.matches('[A-Za-z0-9_-]{16,64}[.]bin'); }
       function pkg() { return firestore.get(/databases/(default)/documents/cloud_packages/$(fname.split('[.]')[0])).data; }
       allow get: if pw() && okName() && (pkg().from_uid == request.auth.uid || request.auth.uid in pkg().to_uids);
       allow create: if pw() && okName() && pkg().from_uid == request.auth.uid && pkg().ready == false
-        && request.resource.size <= 524288000;
+        && request.resource.size <= 2147483648;
       allow delete: if pw() && okName() && pkg().from_uid == request.auth.uid;
+      allow list, update: if false;
+    }
+    // Shared projects (0.3.5): encrypted versions cloud_teams/<team>/<gid>/v<n>.bin. Members of the team (Firestore
+    // cloud_teams/<team>.members) read and upload (each version once, slides/decks/sets ≤ 50 MB, media ≤ 500 MB); only the
+    // owner deletes (clean-up of old versions).
+    match /cloud_teams/{t}/{g}/{fname} {
+      function pw() { return request.auth != null && request.auth.token.firebase.sign_in_provider == 'password'; }
+      function tm() { return firestore.get(/databases/(default)/documents/cloud_teams/$(t)).data; }
+      function okName() { return fname.matches('v[0-9]{1,6}[.]bin') && g.matches('[A-Za-z0-9_-]{8,64}'); }
+      allow get: if pw() && okName() && request.auth.uid in tm().members;
+      allow create: if pw() && okName() && request.auth.uid in tm().members && request.resource.size <= 524288000;
+      allow delete: if pw() && tm().owner_uid == request.auth.uid;
       allow list, update: if false;
     }
     match /{all=**} {

@@ -10,10 +10,10 @@
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
 <link rel="manifest" href="icons/manifest.webmanifest">
 <meta name="theme-color" content="#1c1a17">
-<link rel="stylesheet" href="css/tokens.css">
-<link rel="stylesheet" href="css/app.css">
+<link rel="stylesheet" href="css/tokens.css?v=2">
+<link rel="stylesheet" href="css/app.css?v=3">
 <link rel="stylesheet" href="stats/charts.css">
-<link rel="stylesheet" href="css/portal.css?v=55">
+<link rel="stylesheet" href="css/portal.css?v=67">
 <script>
   // Theme früh setzen (kein Flackern): auto | light | dark aus localStorage
   try { var t = localStorage.getItem('fundus-theme'); if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t; } catch (e) {}
@@ -38,16 +38,16 @@
     <symbol id="ic-gear" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="2"/></symbol>
     <symbol id="ic-stats" viewBox="0 0 16 16"><path d="M2.5 13.5h11M4.5 11V8M8 11V4.5M11.5 11V6.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></symbol>
     <filter id="st-glow" x="-60%" y="-60%" width="220%" height="220%"><feGaussianBlur stdDeviation="2.2" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
-    <symbol id="st-conf" viewBox="0 0 22 22"><circle cx="11" cy="11" r="10" fill="#1f9d55" opacity=".25"/><circle cx="11" cy="11" r="8.2" fill="#1f9d55" filter="url(#st-glow)"/><path d="M6.8 11.4l3 3 5.6-6.2" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
-    <symbol id="st-ok" viewBox="0 0 22 22"><circle cx="11" cy="11" r="9" fill="#1f9d55"/><path d="M6.6 11.4l3 3 5.8-6.4" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
-    <symbol id="st-old" viewBox="0 0 22 22"><circle cx="11" cy="11" r="8.2" fill="#fff" stroke="#1f9d55" stroke-width="2"/><path d="M6.8 11.4l3 3 5.6-6.2" fill="none" stroke="#1f9d55" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="17.5" cy="4.5" r="3.4" fill="#e08a00" stroke="#fff" stroke-width="1.3"/></symbol>
-    <symbol id="st-open" viewBox="0 0 22 22"><path d="M11 2.5L20.5 19H1.5z" fill="#e08a00" stroke="#e08a00" stroke-width="1.5" stroke-linejoin="round"/><path d="M11 8v5" stroke="#fff" stroke-width="2.2" stroke-linecap="round"/><circle cx="11" cy="16.2" r="1.3" fill="#fff"/></symbol>
-    <symbol id="st-dec" viewBox="0 0 22 22"><path d="M11 1.8L20.2 11 11 20.2 1.8 11z" fill="#d1362f"/><path d="M8.6 8.4a2.5 2.5 0 1 1 3.6 2.2c-.8.4-1.2.9-1.2 1.8" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"/><circle cx="11" cy="15.4" r="1.25" fill="#fff"/></symbol>
-    <symbol id="st-un" viewBox="0 0 22 22"><circle cx="11" cy="11" r="8" fill="#fff" stroke="#a3a3a3" stroke-width="2" stroke-dasharray="3.2 2.6"/></symbol>
-    <symbol id="st-nosrc" viewBox="0 0 22 22"><circle cx="11" cy="11" r="8" fill="#fff" stroke="#d1362f" stroke-width="2"/><path d="M5.6 16.4L16.4 5.6" stroke="#d1362f" stroke-width="2" stroke-linecap="round"/></symbol>
-    <symbol id="st-na" viewBox="0 0 22 22"><circle cx="11" cy="11" r="4" fill="#b8b8b8"/></symbol>
-    <symbol id="st-lock" viewBox="0 0 22 22"><rect x="1" y="1" width="20" height="20" rx="6" fill="#fde2e1" stroke="#f1a7a3"/><rect x="6.2" y="10" width="9.6" height="6.8" rx="1.4" fill="#b42318"/><path d="M8 10V8a3 3 0 0 1 6 0v2" fill="none" stroke="#b42318" stroke-width="1.7"/></symbol>
-    <symbol id="st-rev" viewBox="0 0 22 22"><rect x="1" y="1" width="20" height="20" rx="6" fill="#fff" stroke="#d6d6d6"/><circle cx="10" cy="10" r="3.9" fill="none" stroke="#2251ff" stroke-width="1.8"/><path d="M12.9 12.9l3.2 3.2" stroke="#2251ff" stroke-width="1.9" stroke-linecap="round"/></symbol>
+    <symbol id="st-conf" viewBox="0 0 22 22"><circle cx="11" cy="11" r="10" fill="#1f9d55" style="fill:var(--st-ok)" opacity=".25"/><circle cx="11" cy="11" r="8.2" fill="#1f9d55" style="fill:var(--st-ok)" filter="url(#st-glow)"/><path d="M6.8 11.4l3 3 5.6-6.2" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="st-ok" viewBox="0 0 22 22"><circle cx="11" cy="11" r="9" fill="#1f9d55" style="fill:var(--st-ok)"/><path d="M6.6 11.4l3 3 5.8-6.4" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="st-old" viewBox="0 0 22 22"><circle cx="11" cy="11" r="8.2" fill="#fff" stroke="#1f9d55" stroke-width="2" style="fill:var(--color-surface);stroke:var(--st-ok)"/><path d="M6.8 11.4l3 3 5.6-6.2" fill="none" stroke="#1f9d55" style="stroke:var(--st-ok)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="17.5" cy="4.5" r="3.4" fill="#e08a00" style="fill:var(--st-open)" stroke="#fff" stroke-width="1.3"/></symbol>
+    <symbol id="st-open" viewBox="0 0 22 22"><path d="M11 2.5L20.5 19H1.5z" fill="#e08a00" stroke="#e08a00" stroke-width="1.5" stroke-linejoin="round" style="fill:var(--st-open);stroke:var(--st-open)"/><path d="M11 8v5" stroke="#fff" stroke-width="2.2" stroke-linecap="round"/><circle cx="11" cy="16.2" r="1.3" fill="#fff"/></symbol>
+    <symbol id="st-dec" viewBox="0 0 22 22"><path d="M11 1.8L20.2 11 11 20.2 1.8 11z" fill="#d1362f" style="fill:var(--st-decide)"/><path d="M8.6 8.4a2.5 2.5 0 1 1 3.6 2.2c-.8.4-1.2.9-1.2 1.8" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"/><circle cx="11" cy="15.4" r="1.25" fill="#fff"/></symbol>
+    <symbol id="st-un" viewBox="0 0 22 22"><circle cx="11" cy="11" r="8" fill="#fff" stroke="#a3a3a3" stroke-width="2" stroke-dasharray="3.2 2.6" style="fill:var(--color-surface);stroke:var(--st-un)"/></symbol>
+    <symbol id="st-nosrc" viewBox="0 0 22 22"><circle cx="11" cy="11" r="8" fill="#fff" stroke="#d1362f" stroke-width="2" style="fill:var(--color-surface);stroke:var(--st-decide)"/><path d="M5.6 16.4L16.4 5.6" stroke="#d1362f" style="stroke:var(--st-decide)" stroke-width="2" stroke-linecap="round"/></symbol>
+    <symbol id="st-na" viewBox="0 0 22 22"><circle cx="11" cy="11" r="4" fill="#b8b8b8" style="fill:var(--st-na)"/></symbol>
+    <symbol id="st-lock" viewBox="0 0 22 22"><rect x="1" y="1" width="20" height="20" rx="6" fill="#fde2e1" stroke="#f1a7a3" style="fill:var(--st-lock-bg);stroke:var(--st-lock-line)"/><rect x="6.2" y="10" width="9.6" height="6.8" rx="1.4" fill="#b42318" style="fill:var(--st-lock)"/><path d="M8 10V8a3 3 0 0 1 6 0v2" fill="none" stroke="#b42318" style="stroke:var(--st-lock)" stroke-width="1.7"/></symbol>
+    <symbol id="st-rev" viewBox="0 0 22 22"><rect x="1" y="1" width="20" height="20" rx="6" fill="#fff" stroke="#d6d6d6" style="fill:var(--color-surface);stroke:var(--color-border-strong)"/><circle cx="10" cy="10" r="3.9" fill="none" stroke="#2251ff" style="stroke:var(--st-review)" stroke-width="1.8"/><path d="M12.9 12.9l3.2 3.2" stroke="#2251ff" style="stroke:var(--st-review)" stroke-width="1.9" stroke-linecap="round"/></symbol>
     <symbol id="ic-copy" viewBox="0 0 16 16"><rect x="5.2" y="5.2" width="8.3" height="8.3" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M10.6 5.2V3.9c0-.9-.7-1.6-1.6-1.6H4c-.9 0-1.6.7-1.6 1.6V9c0 .9.7 1.6 1.6 1.6h1.2" fill="none" stroke="currentColor" stroke-width="1.4"/></symbol>
     <symbol id="ic-sidebar" viewBox="0 0 16 16"><rect x="1.8" y="2.8" width="12.4" height="10.4" rx="2" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M6 3v10" stroke="currentColor" stroke-width="1.4"/></symbol>
     <symbol id="ic-lock" viewBox="0 0 16 16"><rect x="3" y="7" width="10" height="7" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M5.3 7V5.2a2.7 2.7 0 0 1 5.4 0V7" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></symbol>
@@ -60,28 +60,38 @@
     <symbol id="ic-send" viewBox="0 0 16 16"><path d="M14 2L7.2 8.8M14 2l-4.2 12-2.6-5.2L2 6.2z" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" stroke-linecap="round"/></symbol>
     <symbol id="ic-search" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.6" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M10.4 10.4l3.6 3.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></symbol>
     <symbol id="ic-flask" viewBox="0 0 16 16"><path d="M6.2 2h3.6M6.8 2v4.2L2.9 12.6c-.5.8.1 1.9 1.1 1.9h8c1 0 1.6-1.1 1.1-1.9L9.2 6.2V2M4.6 10h6.8" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <!-- Daten in Projekten: Dokumente (z. B. Interview-Transkripte) und Texte mit Fassungen (§) -->
+    <symbol id="ic-doc" viewBox="0 0 16 16"><path d="M4 1.8h5.2l3.4 3.4v8c0 .6-.4 1-1 1H4c-.6 0-1-.4-1-1V2.8c0-.6.4-1 1-1z" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/><path d="M9 1.9v3.5h3.5M5.4 8h5.2M5.4 10.6h3.6" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="ic-para" viewBox="0 0 16 16"><path d="M10.6 3.6c-.4-1-1.4-1.6-2.6-1.6-1.5 0-2.6.9-2.6 2.1 0 2.8 5.4 2.2 5.4 5.3 0 1-.7 1.7-1.6 2M5.4 12.4c.4 1 1.4 1.6 2.6 1.6 1.5 0 2.6-.9 2.6-2.1 0-2.8-5.4-2.2-5.4-5.3 0-1 .7-1.7 1.6-2" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></symbol>
   </defs>
 </svg>
 
+<div class="mobile-bar" id="mobile-bar">
+  <button type="button" class="mobile-bar__btn" id="nav-open" aria-label="Menü öffnen" aria-controls="sidebar" aria-expanded="false">☰</button>
+  <a class="mobile-bar__title" href="#heute">Fundus</a>
+  <a class="mobile-bar__btn" href="#suche" aria-label="Suchen">⌕</a>
+</div>
+<div class="nav-scrim" id="nav-scrim" hidden></div>
 <div class="shell" id="shell">
   <aside class="sidebar" id="sidebar">
     <div class="brand">
       <span class="brand__logo" aria-hidden="true"></span>
       <span class="brand__text">
         <span class="brand__title">Fundus</span>
-        <span class="brand__sub" id="brand-sub">Evidenzarchiv auf dem Spark</span>
+        <span class="brand__sub" id="brand-sub">Evidenzarchiv</span>
       </span>
       <button type="button" class="sidebar__toggle" id="sidebar-hide" title="Seitenleiste ausblenden (Strg/⌘ + \)" aria-label="Seitenleiste ausblenden" aria-controls="sidebar"><svg class="nav__icon" viewBox="0 0 16 16" aria-hidden="true"><use href="#ic-sidebar"/></svg></button>
     </div>
     <nav id="nav" aria-label="Bereiche"></nav>
-    <div class="sidebar__spacer"></div>
     <div class="sidebar__foot">
-      <div class="row row--between">
+      <div class="sidebar__links" id="sidebar-links"></div>
+      <div class="sidebar__footrow">
         <div class="theme-toggle" role="group" aria-label="Erscheinungsbild" id="theme-toggle">
           <button type="button" data-theme="auto" aria-pressed="true">Auto</button>
           <button type="button" data-theme="light" aria-pressed="false">Hell</button>
           <button type="button" data-theme="dark" aria-pressed="false">Dunkel</button>
         </div>
+        <a class="sidebar__gear" id="nav-admin" href="#verwaltung" title="Verwaltung: lokales Modell, Gemini, Fundus Cloud, System" aria-label="Verwaltung"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#ic-gear"/></svg></a>
       </div>
       <div class="sidebar__status" id="sidebar-status"><span class="status-dot status-dot--unknown" aria-hidden="true"></span><span>Verbinde mit Fundus…</span></div>
     </div>
@@ -102,6 +112,6 @@
   "@floating-ui/core": "./stats/vendor/floating-ui/core.js",
   "@floating-ui/dom": "./stats/vendor/floating-ui/dom.js"
 }}</script>
-<script type="module" src="js/main.js?v=77"></script>
+<script type="module" src="js/main.js?v=97"></script>
 </body>
 </html>

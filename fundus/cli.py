@@ -12,6 +12,8 @@
            | render HTML [PNG] … [--mode M] [--scale N] [--no-register|--dry-run|--wait]   (fundus/render.py)
            | service install|uninstall|status [--dry-run] [--force] [--host H] [--port P]   (fundus/service.py)
            | scheduler status | scheduler run JOB   (fundus/scheduler.py)
+           | db status | db migrate [--no-backup] | db backup [--out FILE] | db restore PATH --yes
+             (numbered migrations with PRAGMA user_version and SQLite-backup copies, fundus/migrations.py)
 """
 from __future__ import annotations
 
@@ -212,7 +214,8 @@ def cmd_exhibits(st: Store, a) -> int:
     if a.action == "deck":
         from fundus import decks
         usage = ('deck set PROJECT NAME PNG|REF [PNG|REF …] [--title T] [--set S] [--pdf FILE] | deck list [PROJECT] | '
-                 'deck show PROJECT/NAME|ID | deck delete PROJECT/NAME|ID | deck pdf FILE [--project P] [--name N] [--force]')
+                 'deck show PROJECT/NAME|ID | deck delete PROJECT/NAME|ID | deck pdf FILE [--project P] [--name N] [--force] | '
+                 'deck pptx PROJECT/NAME|ID [--out FILE] [--version deck|current|verified] [--only-ready]')
         sub_, rest = (args[0], args[1:]) if args else ("list", [])
         if sub_ == "set" and len(rest) >= 3:
             _print(decks.set_sequence(st, rest[0], rest[1], rest[2:], title=a.title, set_ref=a.set, pdf=a.pdf, actor="cli"))
@@ -224,6 +227,8 @@ def cmd_exhibits(st: Store, a) -> int:
             _print(decks.delete_sequence(st, rest[0], project=a.project, actor="cli"))
         elif sub_ == "pdf" and len(rest) == 1:
             _print(decks.import_pdf(st, rest[0], project=a.project, name=a.name, force=a.force, actor="cli"))
+        elif sub_ == "pptx" and len(rest) == 1:
+            _print(cmd_exhibits_pptx(st, a, deck=rest[0]))
         else:
             raise ValueError(usage)
     elif a.action == "fold-versions":
@@ -297,6 +302,15 @@ def cmd_exhibits(st: Store, a) -> int:
     return 0
 
 
+def cmd_exhibits_pptx(st: Store, a, *, deck=None, set_ref=None) -> dict:
+    """`fundus exhibits deck|set pptx REF`: the deck or slide set as PowerPoint (--out FILE, --version, --only-ready)."""
+    from fundus import pptx_export as pe
+    version = a.version if a.version in ("deck", "current", "verified") else ("deck" if deck else "current")
+    out = Path(a.out).expanduser() if a.out else pe.default_out(st, deck=deck, set_ref=set_ref, project=a.project)
+    return pe.export(st, deck=deck, set_ref=set_ref, project=a.project, out=out, version=version,
+                     only_ready=bool(a.only_ready))
+
+
 def _cmd_exhibit_lock(st: Store, a, ex) -> int:
     """`fundus exhibits lock|unlock|locks|copy …`: archive locks and copies (fundus.locks)."""
     from fundus import locks
@@ -333,7 +347,8 @@ def _cmd_exhibit_set(st: Store, a, ex) -> int:
     sub, args = (a.args[0] if a.args else "list"), a.args[1:]
     usage = ('set create PROJECT "TITLE" --folder REL [--folder …] [--slug S] [--note N] | set list [PROJECT] | '
              'set show PROJECT/SET | set folder add|remove PROJECT/SET REL | set rename PROJECT/SET "TITLE" [--slug S] | '
-             'set sharing PROJECT/SET shared|project|inherit')
+             'set sharing PROJECT/SET shared|project|inherit | set pptx PROJECT/SET [--out FILE] '
+             '[--version deck|current|verified] [--only-ready]')
     if sub == "create" and len(args) == 2:
         _print(ex.create_set(st, args[0], args[1], a.folder or [], slug=a.slug, note=a.note))
     elif sub == "list" and len(args) <= 1:
@@ -347,6 +362,8 @@ def _cmd_exhibit_set(st: Store, a, ex) -> int:
         _print(ex.rename_set(st, args[0], title=args[1] if len(args) == 2 else None, slug=a.slug, note=a.note, project=a.project))
     elif sub == "sharing" and len(args) == 2:
         _print(ex.set_set_sharing(st, args[0], None if args[1] == "inherit" else args[1], project=a.project))
+    elif sub == "pptx" and len(args) == 1:
+        _print(cmd_exhibits_pptx(st, a, set_ref=args[0]))
     else:
         raise ValueError(usage)
     return 0
@@ -593,6 +610,94 @@ def cmd_platform(a) -> int:
     return 0 if res["last_result"] == "success" else 1
 
 
+def cmd_db(a) -> int:
+    """`fundus db status|migrate|backup|restore`: database schema and backups (fundus/migrations.py).
+    Never opens a Store: Store() runs the pending migrations itself, `db status` must see them as pending."""
+    from datetime import datetime
+    from fundus import migrations
+    db_path = Path(a.db) if a.db else DEFAULT_DB
+    if a.db_cmd == "status":
+        if not db_path.is_file():
+            print(f"error: {db_path} nicht gefunden", file=sys.stderr)
+            return 1
+        cands = sorted(db_path.parent.glob("backup*.sqlite"), key=lambda p: p.stat().st_mtime, reverse=True)
+        _print({"file": str(db_path), "bytes": db_path.stat().st_size,
+                "schema_version": migrations.current(db_path), "latest": migrations.LATEST,
+                "pending": [{"version": m.version, "name": m.name} for m in migrations.pending(db_path)],
+                "last_backup": str(cands[0]) if cands else None})
+        return 0
+    if a.db_cmd == "migrate":
+        if not db_path.is_file():
+            print(f"error: {db_path} nicht gefunden", file=sys.stderr)
+            return 1
+        con = sqlite3.connect(db_path)
+        try:
+            res = migrations.migrate(con, db_path, backup=not a.no_backup, log=print)
+        except RuntimeError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
+        finally:
+            con.close()
+        _print(res)
+        return 0
+    if a.db_cmd == "backup":
+        if not db_path.is_file():
+            print(f"error: {db_path} nicht gefunden", file=sys.stderr)
+            return 1
+        dst = Path(a.out) if a.out else db_path.parent / f"backup-{datetime.now():%Y%m%d-%H%M}.sqlite"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        src = sqlite3.connect(db_path)
+        out = sqlite3.connect(dst)
+        try:
+            src.backup(out)
+        finally:
+            out.close()
+            src.close()
+        _print({"backup": str(dst), "bytes": dst.stat().st_size})
+        return 0
+    # restore
+    if not a.yes:
+        print("error: restore ersetzt die Datenbank – ohne --yes geschieht nichts", file=sys.stderr)
+        return 1
+    src_p = Path(a.path)
+    if not src_p.is_file():
+        print(f"error: {src_p} ist keine Datei", file=sys.stderr)
+        return 1
+    try:
+        probe = sqlite3.connect(f"file:{src_p}?mode=ro", uri=True)
+        names = {r[0] for r in probe.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    except sqlite3.Error:
+        print(f"error: {src_p} ist keine SQLite-Datei", file=sys.stderr)
+        return 1
+    probe.close()
+    if "meta" not in names:
+        print(f"error: {src_p} ist keine Fundus-Datenbank (Tabelle 'meta' fehlt)", file=sys.stderr)
+        return 1
+    probe.close()
+    before = None
+    if db_path.is_file():
+        cur = sqlite3.connect(db_path)
+        if cur.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' LIMIT 1").fetchone():
+            before = db_path.parent / f"backup-before-restore-{datetime.now():%Y%m%d-%H%M}.sqlite"
+            out = sqlite3.connect(before)
+            try:
+                cur.backup(out)
+            finally:
+                out.close()
+        cur.close()
+    src = sqlite3.connect(src_p)
+    dst = sqlite3.connect(db_path)
+    try:
+        src.backup(dst)
+    finally:
+        dst.commit()
+        dst.close()
+        src.close()
+    print(f"Warnung: {db_path} wurde ersetzt – die laufenden Fundus-Dienste (fundus serve) neu starten.", file=sys.stderr)
+    _print({"restored_from": str(src_p), "database": str(db_path), "backup_before": str(before) if before else None})
+    return 0
+
+
 def cmd_research(st: Store, a) -> int:
     """fundus research list|show|search|worklist|series|import|reindex (fundus/research.py, fundus/research_import.py)."""
     from fundus import research as rs
@@ -606,6 +711,15 @@ def cmd_research(st: Store, a) -> int:
         if not a.verbose:
             res["warnings"] = res["warnings"][:20]
         _print(res)
+        return 0
+    if c == "prereg-import":
+        if len(args) != 1 or not a.frozen_at or not a.source:
+            raise ValueError('research prereg-import REF --frozen-at "YYYY-MM-DD HH:MM" --source "OSF XYZ, sha256 in dataset:N" '
+                             '(freezes the saved draft with the external freeze time)')
+        h = rs.preregister_external(st, args[0], a.frozen_at, a.source, actor="cli", series=a.series)
+        pre = h.get("prereg") or {}
+        _print({"code": h["code"], "frozen_at": pre.get("frozen_at"), "time_source": pre.get("time_source"),
+                "source": pre.get("source"), "sha256": pre.get("sha256")})
         return 0
     if c == "reindex":
         _print({"indexed": rs.reindex(st)})
@@ -707,6 +821,82 @@ def cmd_cloud(st: Store, a) -> int:
 
 
 
+def cmd_team(st: Store, a) -> int:
+    """fundus team <cmd> (fundus.team / fundus.team_media) – shared projects."""
+    from fundus import cloud, team as tm, team_db, team_media
+
+    def resolve_team():
+        if a.team:
+            return a.team
+        if a.project:
+            t = team_db.team_for_project(st, a.project)
+            if not t:
+                raise LookupError(f"Projekt {a.project} wird nicht gemeinsam bearbeitet")
+            return t["id"]
+        return None
+
+    try:
+        if a.team_cmd == "status":
+            _print(tm.status(st, project=a.project, team_id=a.team))
+        elif a.team_cmd == "invitations":
+            _print(tm.invitations(st))
+        elif a.team_cmd == "create":
+            if not a.args:
+                raise ValueError("fundus team create <project> --to <email> … [--confirm]")
+            _print(tm.create(st, a.args[0], a.to or [], confirm_internal=a.confirm, actor="cli"))
+        elif a.team_cmd == "invite":
+            team_id = resolve_team()
+            if not team_id:
+                raise ValueError("fundus team invite --team <id> | --project <name> --to <email> …")
+            _print(tm.invite(st, team_id, a.to or [], actor="cli"))
+        elif a.team_cmd == "accept":
+            team_id = a.team or (a.args[0] if a.args else None)
+            if not team_id:
+                raise ValueError("fundus team accept <team id> [--project <name>]")
+            _print(tm.accept(st, team_id, project=a.project, actor="cli"))
+        elif a.team_cmd == "decline":
+            team_id = a.team or (a.args[0] if a.args else None)
+            if not team_id:
+                raise ValueError("fundus team decline <team id>")
+            _print(tm.decline(st, team_id))
+        elif a.team_cmd == "members":
+            team_id = resolve_team()
+            if not team_id:
+                raise ValueError("fundus team members --team <id> | --project <name>")
+            _print(tm.members(st, team_id))
+        elif a.team_cmd in ("checkout", "checkin", "release"):
+            if not a.args:
+                raise ValueError(f"fundus team {a.team_cmd} <ref> …")
+            _print({"results": [getattr(tm, a.team_cmd)(st, r, actor="cli") for r in a.args]})
+        elif a.team_cmd == "release-expired":
+            team_id = resolve_team()
+            if not team_id:
+                raise ValueError("fundus team release-expired --team <id> | --project <name> [ref …] [--confirm]")
+            _print(tm.release_expired(st, team_id, refs=a.args or None, confirm=a.confirm, actor="cli"))
+        elif a.team_cmd == "sync":
+            _print(tm.sync(st, resolve_team(), actor="cli"))
+        elif a.team_cmd == "remove-member":
+            if not a.args:
+                raise ValueError("fundus team remove-member <email> --team <id> | --project <name> [--confirm]")
+            team_id = resolve_team()
+            if not team_id:
+                raise ValueError("fundus team remove-member <email> --team <id> | --project <name> [--confirm]")
+            _print(tm.remove_member(st, team_id, a.args[0], confirm=a.confirm, actor="cli"))
+        elif a.team_cmd == "media-folders":
+            _print(team_media.folders(st, resolve_team()))
+        elif a.team_cmd == "media-share":
+            if not a.args:
+                raise ValueError("fundus team media-share <folder id> … [--team <id> | --project <name>]")
+            _print({"results": [team_media.share_folder(st, int(r), team_id=a.team, project=a.project,
+                                                           actor="cli") for r in a.args]})
+        elif a.team_cmd == "media-sync":
+            _print(team_media.sync(st, resolve_team(), actor="cli"))
+    except (tm.TeamError, cloud.CloudError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def _set_changes(pairs) -> dict:
     """--set FIELD=VALUE pairs as dataset changes (JSON for code_systems, crosswalk, inputs, tags; keywords comma list)."""
     ch = {}
@@ -723,6 +913,8 @@ def _set_changes(pairs) -> dict:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="fundus", description="Fundus evidence archive")
     ap.add_argument("--db", help=f"database path (default $FUNDUS_DB or {DEFAULT_DB})")
+    ap.add_argument("-v", "--verbose", action="store_true", dest="verbose_all",
+                    help="log INFO instead of WARNING (fundus.log; stderr only)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("stats", help="counts per table, project and industry")
@@ -784,7 +976,7 @@ def main(argv=None) -> int:
 
     sub.add_parser("reindex", help="rebuild the full-text index")
 
-    p = sub.add_parser("embed", help="embed new/changed items for semantic search (Ollama); manage embedding spaces")
+    p = sub.add_parser("embed", help="embed new/changed items for semantic search (configured embedding model); manage embedding spaces")
     p.add_argument("--all", action="store_true", help="re-embed every item (resumable: continues an interrupted run)")
     p.add_argument("--limit", type=int, help="embed at most N items in this run")
     p.add_argument("--model", help=f"embedding model (default: active space, else {embed_defaults()})")
@@ -843,8 +1035,12 @@ def main(argv=None) -> int:
     p.add_argument("--name", help="deck pdf: deck name (default: file name)")
     p.add_argument("--force", action="store_true", help="deck pdf: read again even if unchanged or named by a manifest")
     p.add_argument("--verbose", action="store_true", help="import: list every skipped file")
-    p.add_argument("--version", choices=("auto", "current", "verified"), default="auto",
-                   help="files: which version of each slide (auto = a deck's own version, else the current one)")
+    p.add_argument("--version", choices=("auto", "deck", "current", "verified"), default="auto",
+                   help="files: auto|current|verified (auto = a deck's own version, else the current one) · "
+                        "deck/set pptx: deck|current|verified (default: deck for a deck, current for a set)")
+    p.add_argument("--out", help="deck/set pptx: the .pptx file to write (default: <data dir>/exports/<project>-<name>-<timestamp>.pptx)")
+    p.add_argument("--only-ready", action="store_true", help="deck/set pptx: export only slides with verification "
+                                                             "confidence ≥ 2 (for final decks); the rest are listed as skipped")
 
     p = sub.add_parser("photos", help="photo archive: import files/folders/decks, annotate with the local vision model, search")
     ps = p.add_subparsers(dest="photos_cmd", required=True)
@@ -860,7 +1056,7 @@ def main(argv=None) -> int:
     pi.add_argument("--consent", choices=("yes", "no", "unknown"), default="yes")
     pi.add_argument("--usage", choices=("internal", "teaching", "publication"), default="publication")
     pi.add_argument("--flat", action="store_true", help="do not descend into sub-folders")
-    pa = ps.add_parser("annotate", help="annotate new photos with gemma4 (about 20 s per photo; the server does this in the background too)")
+    pa = ps.add_parser("annotate", help="annotate new photos with the local vision model (llm_model_vision; about 20 s per photo; the server does this in the background too)")
     pa.add_argument("ids", nargs="*", type=int)
     pa.add_argument("--limit", type=int)
     pa.add_argument("--retry-failed", action="store_true")
@@ -917,10 +1113,13 @@ def main(argv=None) -> int:
     p = sub.add_parser("datasets", help="datasets (fundus.datasets): add files/folders, describe, search, show, query, purge")
     p.add_argument("datasets_cmd", choices=("add", "describe", "search", "show", "preview", "query", "update", "checked", "due", "crosswalk",
                                             "remove", "restore", "purge", "ask", "catalog", "locations", "fixity", "orphans",
-                                            "at", "version", "convert-text"))
+                                            "at", "version", "convert-text", "assign", "unassign", "project",
+                                            "evict", "rehydrate", "evict-candidates", "link-sources"))
     p.add_argument("args", nargs="*", help="add: files/folders · search: words · ask: a free-text question (local model) · "
                                            "show/preview/query/remove/restore: ref (query: ref SQL) · at: REF YYYY-MM-DD · "
-                                           "version: REF N (with --valid-from/--valid-to/--version-label …) · convert-text: REF --spec FILE")
+                                           "version: REF N (with --valid-from/--valid-to/--version-label …) · convert-text: REF --spec FILE · "
+                                           "assign/unassign: REF PROJECT (portal project) · project: PROJECT (its data) · "
+                                           "evict/rehydrate: REF")
     for o in ("--title", "--description", "--publisher", "--source-title", "--url", "--license", "--published", "--project", "--note",
               "--dataset", "--table"):
         p.add_argument(o)
@@ -932,6 +1131,7 @@ def main(argv=None) -> int:
     p.add_argument("--reference", action="store_true", help="add: register ONE folder/file as a reference (nothing copied)")
     p.add_argument("--retrieved-at", help="add: ISO date the data was obtained (citation)")
     p.add_argument("--script", help="add: script that fetched or built the data (provenance)")
+    p.add_argument("--sketch", help="add: rough notes for the local model's description (guidance; later: update --set sketch=…)")
     p.add_argument("--all", action="store_true", help="fixity: check every file (default: within --budget-gb)")
     p.add_argument("--budget-gb", type=float, default=20, help="fixity: GB of originals to re-hash per run (default 20)")
     p.add_argument("--purge", action="store_true", help="orphans: DELETE the reported orphan files (only on Falk's instruction)")
@@ -949,10 +1149,31 @@ def main(argv=None) -> int:
     p.add_argument("--source-url", help="add --text / version: where this version was obtained")
     p.add_argument("--spec", help="convert-text: JSON file {identifier, jurisdiction, act_type, issuer, base, versions: […]}")
     p.add_argument("--dry-run", action="store_true", help="convert-text: show the plan, change nothing")
+    # data in projects (fundus.project_data): the dataset shows in the portal under the project, below its slide sets
+    p.add_argument("--assign-project", action="append", default=[], metavar="SLUG",
+                   help="add: also assign the dataset to this portal project (repeat for several)")
+    p.add_argument("--folder", help="add --assign-project / assign: folder inside the project (reserved, not shown yet)")
+    # storage-saving datasets (fundus.dataset_storage, 9 Nov 2026)
+    p.add_argument("--origin", choices=("downloaded", "derived", "own"),
+                   help="add: where the data comes from (default: inferred; later update --set origin=…)")
+    p.add_argument("--drop-source", action="store_true",
+                   help="add (only --origin downloaded): delete the source files after checksum + Parquet verification")
+    p.add_argument("--apply", action="store_true", help="evict / link-sources: really do it (default: show the plan only)")
+    p.add_argument("--delete-source", action="store_true",
+                   help="evict: also delete the registered source files in Fundus-Data (checksum must match) / a reference's folder")
+    p.add_argument("--all-versions", action="store_true", help="evict: also the files of older versions")
+    p.add_argument("--background", action="store_true", help="rehydrate: run as a background process (status in `datasets show`)")
+    p.add_argument("--min-gb", type=float, default=5, help="evict-candidates: datasets with at least this many GB (default 5)")
+    p.add_argument("--paths", action="store_true", help="evict-candidates: classify the folders of Fundus-Data instead (du)")
+    p.add_argument("--root", help="evict-candidates --paths: folder to audit (default ~/Projects/Software/Fundus-Data)")
+    p.add_argument("--json", action="store_true", help="evict-candidates: JSON only (default: table on stderr + JSON)")
 
     p = sub.add_parser("research", help="research registry: hypotheses (pre-registered) and findings – list, show, search, "
                                         "worklist, series, import, reindex (fundus.research)")
-    p.add_argument("research_cmd", choices=("list", "show", "search", "worklist", "series", "import", "reindex", "dedupe"))
+    p.add_argument("research_cmd", choices=("list", "show", "search", "worklist", "series", "import", "reindex", "dedupe",
+                                                 "prereg-import"))
+    p.add_argument("--frozen-at", help="prereg-import: freeze time of the external registration, local 'YYYY-MM-DD HH:MM'")
+    p.add_argument("--source", help="prereg-import: the external registration (e.g. 'OSF ADYPE, sha256 in dataset:364')")
     p.add_argument("--apply", action="store_true", help="dedupe: mark the duplicates (default: dry run, report only)")
     p.add_argument("args", nargs="*", help="show: ref · search: words · series: slug · import: folder (_analysen)")
     p.add_argument("--dry-run", action="store_true", help="import: count only, write nothing")
@@ -972,6 +1193,19 @@ def main(argv=None) -> int:
                                            "lookup: emails · contacts: [<email> confirm|unconfirm|accept_key|remove]")
     p.add_argument("--to", action="append", help="share: recipient email (repeat for several)")
     p.add_argument("--confirm-internal", action="store_true", help="share: send internal slides too (after checking the list)")
+
+    p = sub.add_parser("team", help="Shared projects (fundus.team): locks, check-in, members, media")
+    p.add_argument("team_cmd", choices=("status", "invitations", "create", "invite", "accept", "decline", "members",
+                                        "checkout", "checkin", "release", "release-expired", "sync", "remove-member",
+                                        "media-folders", "media-share", "media-sync"))
+    p.add_argument("args", nargs="*", help="create: project · accept/decline: team id · members: team (--team/--project) · "
+                                          "checkout/checkin/release: refs · release-expired: refs (optional) · "
+                                          "remove-member: email · media-share: folder ids")
+    p.add_argument("--project", help="shared project slug (with --team: id)")
+    p.add_argument("--team", help="team id")
+    p.add_argument("--to", action="append", default=[], help="create/invite: recipient email (repeat)")
+    p.add_argument("--confirm", action="store_true", help="release-expired/remove-member: carry out instead of preview · "
+                                                          "create: send internal slides too")
 
     p = sub.add_parser("favorites", help="favourite slides (fundus.favorites): list, add, remove")
     p.add_argument("fav_cmd", choices=("list", "add", "remove"))
@@ -1040,6 +1274,18 @@ def main(argv=None) -> int:
     p.add_argument("--to", dest="dst", required=True, help="new folder (absolute, or relative to ~/Projects)")
     p.add_argument("--dry-run", action="store_true", help="only count (opens the database read-only)")
 
+    p = sub.add_parser("db", help="database schema: status of the numbered migrations (fundus/migrations.py), "
+                                  "migrate, backup and restore (SQLite backup API, never a file copy)")
+    pd = p.add_subparsers(dest="db_cmd", required=True)
+    pd.add_parser("status", help="file, size, schema version (user_version), LATEST, pending migrations, last backup")
+    pm = pd.add_parser("migrate", help="run the pending migrations, with a backup file before the first one")
+    pm.add_argument("--no-backup", action="store_true", help="skip the backup file")
+    pb = pd.add_parser("backup", help="consistent copy of the database (SQLite backup API)")
+    pb.add_argument("--out", help="target file (default <db dir>/backup-<YYYYmmdd-HHMM>.sqlite)")
+    pr = pd.add_parser("restore", help="replace the database with a backup file (refuses without --yes)")
+    pr.add_argument("path", help="SQLite file to restore from (must have a 'meta' table)")
+    pr.add_argument("--yes", action="store_true", help="confirm the replacement")
+
     p = sub.add_parser("snapshot", help="consistent copy of the database for backups")
     p.add_argument("--out", help="target file (default data/backup/fundus.sqlite)")
 
@@ -1078,6 +1324,25 @@ def main(argv=None) -> int:
     p.add_argument("--no-call", action="store_true", help="do not send the test request (no cost), only credentials")
     p.add_argument("--json", action="store_true", help="the report as JSON")
 
+    p = sub.add_parser("health", help="semantic search: embedding endpoint probe, fallbacks of the last 24 h (as GET /api/health)")
+    p.add_argument("--refresh", action="store_true", help="probe now instead of using the 60 s cache")
+
+    p = sub.add_parser("verified", help="list items whose 'verified' came from a Claude session (actor mcp…), unchanged")
+    p.add_argument("--by-session", action="store_true", help="only session verifications (the default and only mode for now)")
+    p.add_argument("--since", help="ISO date, e.g. 2026-11-04")
+    p.add_argument("--all", action="store_true", help="also items that are no longer verified")
+    p.add_argument("--limit", type=int, default=500)
+
+    p = sub.add_parser("verify", help="mark ONE item verified (Falk only – sessions never verify; independent checks do)")
+    p.add_argument("kind", choices=ITEM_KINDS)
+    p.add_argument("id", type=int)
+    p.add_argument("--note", required=True, help="what was checked against which source")
+
+    p = sub.add_parser("usage-noise", help="dataset_use rows that were no use (bulk 'show' bursts of the Research-Dashboard "
+                                          "timer); dry run unless --apply")
+    p.add_argument("--apply", action="store_true", help="delete them (take a .backup of the database first)")
+    p.add_argument("--min-burst", type=int, default=3, help="distinct datasets in the same second that make a burst (default 3)")
+
     p = sub.add_parser("export", help="export items (public only by default)")
     p.add_argument("--format", choices=("jsonl", "csv"), default="jsonl")
     p.add_argument("--out", help="file (default stdout)")
@@ -1085,6 +1350,10 @@ def main(argv=None) -> int:
     p.add_argument("--include-internal", action="store_true")
 
     a = ap.parse_args(argv)
+    from fundus import log
+    log.setup("fundus-cli", level="INFO" if a.verbose_all else "WARNING")   # stderr only, no logfile
+    if a.cmd == "db":   # no Store here: Store() runs the pending migrations itself
+        return cmd_db(a)
     if a.cmd in ("serve", "render", "service", "scheduler"):   # no Store here: they open their own (or none)
         return cmd_platform(a)
     if a.cmd in ("llm", "vertex"):   # checks of the optional services: no Store (they never write to the archive)
@@ -1157,6 +1426,18 @@ def main(argv=None) -> int:
             except Exception as e:
                 counts["_embed"] = {"error": f"{type(e).__name__}: {e}"}
             _print({"imported": counts, "stats": st.stats()})
+        elif a.cmd == "health":
+            from fundus import health
+            _print(health.health(st, force=a.refresh))
+        elif a.cmd == "verified":
+            from fundus import verify
+            _print(verify.session_verified(st, since=a.since, still_verified=not a.all, limit=a.limit))
+        elif a.cmd == "verify":
+            from fundus import verify
+            _print(verify.set_verified(st, a.kind, a.id, a.note, actor="cli"))
+        elif a.cmd == "usage-noise":
+            from fundus import dataset_catalog as cat
+            _print(cat.usage_noise(st, apply=a.apply, min_burst=a.min_burst))
         elif a.cmd == "photos":
             return cmd_photos(st, a)
         elif a.cmd == "cleanup":
@@ -1171,14 +1452,24 @@ def main(argv=None) -> int:
             from fundus import datasets as dsm
             c, args = a.datasets_cmd, a.args
             from fundus import dataset_catalog as cat
+            from fundus import project_data as pdm
+            targets = pdm.json_projects(a.assign_project) if c == "add" else []
+            for t_ in targets:
+                pdm._project(t_)               # a bad project slug fails before any file is copied
 
             def _after_add(res):
-                """add/--reference: apply --set FIELD=VALUE and --next-expected right away (no separate update needed)."""
+                """add/--reference: apply --set FIELD=VALUE and --next-expected right away (no separate update needed),
+                then --assign-project (portal projects)."""
                 ch = _set_changes(a.set)
                 if a.next_expected:
                     ch["next_expected"] = a.next_expected
+                if a.sketch and res.get("holding") == "reference":   # stored tables/documents get it inside add()
+                    ch["sketch"] = a.sketch
                 if ch and isinstance(res, dict) and res.get("ref"):
                     res["updated"] = dsm.update(st, res["ref"], ch, actor="cli").get("changed", sorted(ch))
+                if targets and isinstance(res, dict) and res.get("dataset"):
+                    res["projects"] = [{k: x[k] for k in ("project", "folder") if x.get(k)}
+                                       for x in pdm.assign_many(st, res["dataset"], targets, folder=a.folder, actor="cli")]
                 return res
             if c == "add" and a.internal:      # `add --internal` means visibility internal (it was silently ignored before)
                 a.visibility = "internal"
@@ -1188,17 +1479,31 @@ def main(argv=None) -> int:
                 _print(_after_add(cat.add_reference(st, args[0], title=a.title, description=a.description, source_title=a.source_title,
                                          publisher=a.publisher, url_=a.url, license=a.license, published=a.published,
                                          project=a.project, visibility=a.visibility, note=a.note, retrieved_at=a.retrieved_at,
-                                         script=a.script, actor="cli")))
+                                         script=a.script, actor="cli", origin=a.origin)))
             elif c == "add":
                 prog = lambda n, t, f: print(f"\r{n}/{t} {Path(f).name[:60]:60}", end="", file=sys.stderr, flush=True)
                 _print(_after_add(dsm.add(st, args, title=a.title, description=a.description, source_title=a.source_title, publisher=a.publisher,
                                url_=a.url, license=a.license, published=a.published, project=a.project, visibility=a.visibility,
-                               dataset=a.dataset, note=a.note, actor="cli", progress=prog, retrieved_at=a.retrieved_at,
+                               dataset=a.dataset, note=a.note, actor="cli", progress=prog, retrieved_at=a.retrieved_at, sketch=a.sketch,
                                script=a.script, text=a.text, identifier=a.identifier, jurisdiction=a.jurisdiction,
                                act_type=a.act_type, issuer=a.issuer, valid_from=a.valid_from, valid_to=a.valid_to,
-                               version_label=a.version_label, published_at=a.published_at, source_url=a.source_url)))
+                               version_label=a.version_label, published_at=a.published_at, source_url=a.source_url,
+                               origin=a.origin, drop_source=a.drop_source)))
             elif c == "describe":
                 _print(dsm.describe_pending(st, retry_failed=a.retry_failed))
+            elif c in ("assign", "unassign"):     # datasets assign REF PROJECT [--folder …]
+                if len(args) != 2:
+                    raise ValueError(f"datasets {c} REF PROJECT")
+                out = (pdm.assign(st, args[0], args[1], folder=a.folder, actor="cli") if c == "assign"
+                       else pdm.unassign(st, args[0], args[1], actor="cli"))
+                _print({**out, "projects": pdm.dataset_projects(st, out["dataset"])})
+            elif c == "project":                  # datasets project SLUG: the data of a portal project
+                if len(args) != 1:
+                    raise ValueError("datasets project PROJECT")
+                items = pdm.project_datasets(st, args[0])
+                _print({"project": args[0], "total": len(items), "datasets": [
+                    {k: x.get(k) for k in ("ref", "title", "icon", "kind", "tables", "documents_n", "rows", "visibility", "folder",
+                                           "status") if x.get(k) not in (None, "")} for x in items]})
             elif c in ("at", "version", "convert-text"):      # texts with versions
                 from fundus import dataset_texts as tx
                 if c == "at":
@@ -1264,6 +1569,36 @@ def main(argv=None) -> int:
                 _print(dsm.remove(st, args[0], restore=c == "restore", actor="cli"))
             elif c == "purge":
                 _print(dsm.purge_removed(st))
+            elif c in ("evict", "rehydrate", "evict-candidates", "link-sources"):     # storage-saving datasets
+                from fundus import dataset_storage as dst
+                if c == "link-sources":    # duplicates in Fundus-Data → symlinks to the stored copy (dry run without --apply)
+                    res = dst.link_sources(st, apply=a.apply, ids=[int(x.split(":")[-1]) for x in args] or None)
+                    _print({**res, "items": res["items"][:40]})
+                elif c == "evict":
+                    if len(args) != 1:
+                        raise ValueError("datasets evict REF [--apply] [--delete-source] [--all-versions]")
+                    _print(dst.evict(st, args[0], delete_source=a.delete_source, all_versions=a.all_versions,
+                                     dry_run=not a.apply, actor="cli"))
+                elif c == "rehydrate":
+                    if len(args) != 1:
+                        raise ValueError("datasets rehydrate REF [--background]")
+                    _print(dst.start_rehydrate(st, args[0]) if a.background else
+                           dst.rehydrate(st, args[0], actor="cli", log=lambda m: print(m, file=sys.stderr, flush=True)))
+                elif a.paths:
+                    res = dst.audit_paths(st, a.root)
+                    if not a.json:
+                        print(dst.table([x for x in res["folders"] if x["gb"] >= a.min_gb or x["level"] == 1][:60],
+                                        [("path", "Ordner", 60), ("gb", "GB", 8), ("class", "Klasse", 15), ("datasets_n", "Datensätze", 10),
+                                         ("also_stored_in_fundus", "auch in Fundus gespeichert", 40)]), file=sys.stderr)
+                    _print(res)
+                else:
+                    res = dst.candidates(st, a.min_gb)
+                    if not a.json:
+                        print(dst.table(res["items"], [("ref", "Ref", 12), ("title", "Titel", 50), ("gb_total", "GB", 8),
+                                                       ("origin", "Herkunft", 11), ("recipe", "Rezept", 6), ("last_real_use", "letzte Nutzung", 19),
+                                                       ("source_in_fundus_data_gb", "GB in Fundus-Data", 8), ("evictable", "auslagerbar", 6),
+                                                       ("why_not", "Grund", 80)]), file=sys.stderr)
+                    _print(res)
         elif a.cmd == "favorites":
             from fundus import favorites
             if a.fav_cmd == "list":
@@ -1347,6 +1682,8 @@ def main(argv=None) -> int:
                 _print(projects.set_title(st, a.args[0], a.args[1] if len(a.args) > 1 else None))
         elif a.cmd == "cloud":
             return cmd_cloud(st, a)
+        elif a.cmd == "team":
+            return cmd_team(st, a)
         elif a.cmd == "exhibits":
             return cmd_exhibits(st, a)
         elif a.cmd == "eval-search":

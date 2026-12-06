@@ -1,6 +1,6 @@
 /**
  * Ansicht „Papierkorb“ (#papierkorb): gelöschte Folien, Foliensätze und Projekte (fundus/trash.py) – von Falk im Portal
- * oder von Claude-Sessions (fundus_exhibit_trash). Jeder Eintrag: Vorschau, Herkunft, wer und wann, Tage bis zum
+ * oder von Claude-Sessions (fundus_exhibit_manage, action='trash'). Jeder Eintrag: Vorschau, Herkunft, wer und wann, Tage bis zum
  * endgültigen Löschen (30 Tage). Wiederherstellen legt alles an den alten Ort zurück (samt Decks und gespeicherten
  * Suchen); „Endgültig löschen“ und „Papierkorb leeren“ löschen Folien, Versionen, Feedback und nicht mehr gebrauchte
  * Dateien – nicht rückgängig zu machen.

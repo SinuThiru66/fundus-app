@@ -36,6 +36,19 @@ def _no_ollama():
 
 
 @pytest.fixture(autouse=True)
+def _no_install_config(tmp_path_factory, monkeypatch):
+    """Tests never read the live install's config file (data/config.json: the Spark's model wiring, public URL); they
+    see the built-in defaults unless they write their own (the cfg fixture in test_llm.py)."""
+    p = tmp_path_factory.mktemp("cfg") / "config.json"
+    p.write_text("{}")
+    monkeypatch.setenv("FUNDUS_CONFIG", str(p))
+    monkeypatch.setenv("FUNDUS_SECRETS", str(p.parent / "secrets.json"))     # never the live API keys
+    for e in ("FUNDUS_GEMINI_API_KEY", "FUNDUS_VERTEX_AUTH", "FUNDUS_GEMINI_API_BACKEND", "FUNDUS_GEMINI_WORKERS",
+              "FUNDUS_LLM_PRIORITY"):
+        monkeypatch.delenv(e, raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _no_vertex(monkeypatch):
     """Tests never call Vertex AI: background Gemini checks do not start, generate() fails loudly unless a test fakes it."""
     from fundus import gemini

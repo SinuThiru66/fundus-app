@@ -145,6 +145,13 @@ def set_sequence(store: Store, project: str, name: str, slides: list, title: str
     if psha:
         _seen(store, psha, pp, {"manifest": out["id"]})
     out["missing"] = missing
+    from fundus import team as _team             # shared project (0.3.5): the deck order goes to the team register
+    try:
+        tr = _team.deck_changed(store, project, name, actor=actor)
+        if tr:
+            out["team"] = tr
+    except Exception as e:                       # noqa: BLE001 – saving the deck locally never fails because of the team
+        out["team"] = {"error": str(e)}
     return out
 
 
@@ -158,7 +165,7 @@ def get_sequence(store: Store, ref, project: str | None = None) -> dict:
         row = store.db.execute("SELECT * FROM exhibit_sequence WHERE project = ? AND name = ?", (_slug(project or ""), s)).fetchone()
     if row is None:
         raise LookupError(f"no ordered deck '{ref}'")
-    out = _brief(row)
+    out = _brief(row, store)
     out["slides"] = [{"position": r["position"], "id": r["exhibit_id"], "slug": r["slug"], "version": r["version"],
                       **({"score": round(r["score"], 4)} if r["score"] is not None else {})}
                      for r in store.db.execute("SELECT i.*, e.slug FROM exhibit_sequence_item i JOIN exhibit e ON e.id = i.exhibit_id "
@@ -166,15 +173,68 @@ def get_sequence(store: Store, ref, project: str | None = None) -> dict:
     return out
 
 
-def _brief(row) -> dict:
-    return {k: row[k] for k in ("id", "project", "name", "title", "set_id", "source", "pdf_path", "pages", "matched",
-                                "created_at", "updated_at") if row[k] is not None}
+def _technical(title: str | None, name: str | None) -> bool:
+    """True when a deck has no real presentation name: none, the same as its (file) name, or file-name-like."""
+    t = (title or "").strip()
+    if not t:
+        return True
+    filelike = re.fullmatch(r"[\w.\-]+", t) is not None and ("_" in t or t.count("-") >= 2 or t.islower())
+    return filelike
+
+
+def pretty_name(name: str) -> str:
+    """'Smith_Convincing-the-CEO_2026-11-13' → 'Smith Convincing the CEO 2026-11-13' (last resort)."""
+    t = re.sub(r"(?<=\d)-(?=\d)", "\u2011", name or "")          # keep dates together
+    t = re.sub(r"[_\-]+", " ", t).replace("\u2011", "-")
+    return " ".join(t.split())
+
+
+def display_title(store: Store, row) -> str:
+    """The presentation name people see (0.3): the stored title unless it is only the technical name; then the title of
+    the deck's first slide (title slide), the slide set's title, or the prettified name."""
+    if not _technical(row["title"], row["name"]):
+        return row["title"]
+    first = store.db.execute("SELECT e.title, e.kind FROM exhibit_sequence_item i JOIN exhibit e ON e.id = i.exhibit_id "
+                             "WHERE i.sequence_id = ? ORDER BY i.position LIMIT 1", (row["id"],)).fetchone()
+    if first and first["title"] and (first["kind"] == "section" or len(first["title"]) <= 70) \
+            and not re.fullmatch(r"[\w.\- ]{1,12}", first["title"]):
+        return first["title"]
+    if row["set_id"]:
+        s = store.db.execute("SELECT title FROM exhibit_set WHERE id = ?", (row["set_id"],)).fetchone()
+        if s and s["title"] and s["title"] not in ("00 Unsorted", "Hauptfoliensatz"):
+            return s["title"]
+    return pretty_name(row["name"])
+
+
+def _brief(row, store: Store | None = None) -> dict:
+    out = {k: row[k] for k in ("id", "project", "name", "title", "set_id", "source", "pdf_path", "pages", "matched",
+                               "created_at", "updated_at") if row[k] is not None}
+    if store is not None and _technical(row["title"], row["name"]):
+        out["title"] = display_title(store, row)
+        out["title_derived"] = True        # no real name stored: rename with fundus_exhibit_deck(action='rename', …)
+    return out
+
+
+def rename_sequence(store: Store, ref, title: str, project: str | None = None, actor: str = "exhibits") -> dict:
+    """Set the presentation name of an ordered deck (shown in the portal and the app)."""
+    from fundus import locks
+    title = " ".join(str(title or "").split())
+    if not title:
+        raise ValueError("title: the presentation's full name, e.g. 'Status quo report phase 1 – Where sales, service and AI stand today'")
+    seq = get_sequence(store, ref, project)
+    if seq.get("set_id"):
+        locks.guard_set(store, seq["set_id"], f"renaming the deck '{seq['name']}'")
+    old = store.db.execute("SELECT title FROM exhibit_sequence WHERE id = ?", (seq["id"],)).fetchone()["title"]
+    with store.batch(actor):
+        store.db.execute("UPDATE exhibit_sequence SET title = ?, updated_at = updated_at WHERE id = ?", (title, seq["id"]))
+        store.log("exhibit_sequence", seq["id"], "update", {"title": {"old": old, "new": title}})
+    return {"deck": seq["id"], "name": seq["name"], "title": title}
 
 
 def list_sequences(store: Store, project: str | None = None) -> list[dict]:
     rows = store.db.execute("SELECT * FROM exhibit_sequence" + (" WHERE project = ?" if project else "") +
                             " ORDER BY project, updated_at DESC, id DESC", ([_slug(project)] if project else [])).fetchall()
-    return [_brief(r) for r in rows]
+    return [_brief(r, store) for r in rows]
 
 
 def delete_sequence(store: Store, ref, project: str | None = None, actor: str = "exhibits") -> dict:
@@ -206,7 +266,7 @@ def gallery_sequences(store: Store, project: str, set_id: int | None = None) -> 
                 if i["html_sha"]:
                     it["html"] = ex.url(i["html_sha"], i["html_ext"] or "html", project, internal)
             slides.append(it)
-        out.append({**_brief(r), "slides": slides})
+        out.append({**_brief(r, store), "slides": slides})
     return out
 
 

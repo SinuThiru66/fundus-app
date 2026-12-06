@@ -1,13 +1,17 @@
 /**
- * Bereich „Prüfungen“ des Fundus-Portals: alle freigegebenen Prüfungen (Personen per Link, Gemini) mit Fortschritt,
- * die Punkte, die auf deine Entscheidung warten, und je Prüfung Personen (Links kopieren, entziehen, einladen), Folien
- * und das Feedback mit seinem Status. Hash: #pruefungen (Übersicht), #pruefungen?r=<id> (eine Prüfung).
- * Daten: GET /api/reviews, GET /api/reviews/<id>, POST /api/reviews/<id> {action}, GET /api/feedback?review|status.
+ * Bereich „Prüfungen“ des Fundus-Portals (0.3: Entscheidungs-Inbox). Reiter Entscheiden · Offen · Laufende Prüfungen ·
+ * Erledigt: Entscheiden/Offen/Erledigt sind Liste + Detail (pruefungen-inbox.js), „Laufende Prüfungen“ zeigt die
+ * Prüfungen (Personen per Link, Gemini) und Prüfschleifen als dichte Tabellen. Eine Prüfung im Detail: Personen (Links
+ * kopieren, entziehen, einladen), Folien und das Feedback mit seinem Status.
+ * Hash: #pruefungen?t=entscheiden|offen|laufend|erledigt, #pruefungen?r=<id> (eine Prüfung).
+ * Daten: GET /api/reviews, GET /api/reviews/<id>, POST /api/reviews/<id> {action}, GET /api/feedback?review|status,
+ * GET /api/exhibits (Titel von Projekten und Foliensätzen).
  */
-import { el, pageHead, card, emptyNote, dataTable, badge, confirmDialog } from '../lib/dom.js';
+import { el, pageHead, card, emptyNote, dataTable, badge, confirmDialog, segmented } from '../lib/dom.js';
 import * as fmt from '../lib/fmt.js';
 import { api, feedbackItem, REVIEW_STATUS, GEMINI, linkField, progressRow } from './review-ui.js';
 import { openViewer } from './viewer.js';
+import { mount, flatten, nameIndex } from './pruefungen-inbox.js';
 
 const fullPng = (u) => (u ? u.replace(/\.preview\.png(\?|$)/, '.png$1') : u);
 /** Vorschaubild, das per Klick die Grossansicht öffnet (blättern über alle Bilder der Gruppe). */
@@ -30,10 +34,10 @@ const LOOP_STATE = { queued: ['vorgemerkt', 'outline'], checking: ['Gemini prüf
 const seq = (a) => (arr(a).length ? arr(a).join(' → ') : '–');
 
 /** Prüfschleifen aus Sessions: Runde, Zustand und die Kennzahl, wie stark der Folienumfang je Runde schrumpft. */
-function loopsCard(loops) {
+function loopsCard(loops, names = null) {
   if (!arr(loops).length) return null;
   const cols = [
-    { key: 'project', label: 'Projekt', render: (l) => `${l.project} · #${l.loop}` },
+    { key: 'project', label: 'Projekt', render: (l) => `${names ? names.project(l.project) : l.project} · #${l.loop}` },
     { key: 'round', label: 'Runde', num: true, render: (l) => `${l.round}/${l.max_rounds}` },
     { key: 'state', label: 'Zustand', render: (l) => {
       const [t, tone] = LOOP_STATE[l.state] ?? [l.state, 'outline'];
@@ -51,18 +55,36 @@ function loopsCard(loops) {
     { key: 'first', label: 'Runde 1 fehlerfrei', num: true, render: (l) => (l.kpi?.first_pass_clean_pct == null ? '–' : `${l.kpi.first_pass_clean_pct} %`) },
     { key: 'reason', label: 'Ergebnis', render: (l) => l.reason ?? (l.state === 'waiting' ? 'wartet auf die Session' : '–') },
   ];
-  return card({ title: 'Prüfschleifen', accent: 'Gemini',
-    sub: 'Aus einer Session gestartet: Gemini prüft, die Session arbeitet ein, Gemini prüft die überarbeiteten Folien – bis nichts mehr zu ändern ist (höchstens die angegebenen Runden). Konvergenz = wie viel kleiner der Folienumfang im Schnitt je Runde wird.' },
-    dataTable(cols, loops));
+  return el('section.ib-sec', el('div.ib-sec__head', el('h2', 'Prüfschleifen'),
+    el('span.ib-note', 'Gemini prüft, die Session arbeitet ein, Gemini prüft die überarbeiteten Folien – bis nichts mehr zu ändern ist. Konvergenz = wie viel kleiner der Folienumfang je Runde wird.')),
+  dataTable(cols, loops, { compact: true }));
 }
+
+const TABS = [{ value: 'entscheiden', label: 'Entscheiden' }, { value: 'offen', label: 'Offen' },
+  { value: 'laufend', label: 'Laufende Prüfungen' }, { value: 'erledigt', label: 'Erledigt' }];
 
 export function render(root, ctx) {
   let alive = true;
   let timer = null;
-  const rid = new URLSearchParams(location.hash.split('?')[1] ?? '').get('r');
-  const head = pageHead({ title: 'Prüfungen', accent: 'Prüfungen', lede: 'Lade Prüfungen …' });
-  const body = el('div.rv-page', { 'aria-live': 'polite' });
-  root.append(head, body);
+  const hp = new URLSearchParams(location.hash.split('?')[1] ?? '');
+  const rid = hp.get('r');
+  let head;
+  let body;
+  // Inbox (ohne ?r=): Reiter, Daten, eingehängte Liste
+  let tab = TABS.some((t) => t.value === hp.get('t')) ? hp.get('t') : null;
+  const data = { decision: [], open: [], done: null, reviews: [], loops: [], names: nameIndex(null), counted: false };
+  let inbox = null;
+  let tabsBox = null;
+  if (rid) {
+    head = pageHead({ title: 'Prüfungen', accent: 'Prüfungen', lede: 'Lade Prüfung …' });
+    body = el('div.rv-page', { 'aria-live': 'polite' });
+    root.append(head, body);
+  } else {
+    tabsBox = el('div.ib-tabs');
+    head = el('header.ib-head', el('h1', 'Prüfungen'), tabsBox, el('span.ib-keys', 'A übernehmen · R ablehnen · E eigene Vorgabe · J/K nächster'));
+    body = el('div.ib-body');
+    root.append(head, body);
+  }
   const fail = (e) => { if (alive) body.replaceChildren(el('div.alert.alert--error', el('strong', 'Nicht ladbar. '), e.message)); };
   const reopen = async (d, instruction) => {
     try { await api('/api/feedback', { id: d.id, action: 'reopen', instruction }); ctx.toast('Punkt wieder offen – die nächste Session arbeitet ihn ein.'); }
@@ -80,15 +102,76 @@ export function render(root, ctx) {
     el('ul.rv-fbs', arr(s.items).map((d) => feedbackItem(d, { onReopen: reopen }))))));
   };
 
+
+  const now = () => new Date().toISOString().slice(0, 19).replace('T', ' ');
+  // laufend: offen, nicht abgeschlossen, Links nicht abgelaufen – oder Gemini prüft gerade
+  const isRunning = (r) => ['queued', 'running'].includes(r.gemini)
+    || (['draft', 'open'].includes(r.status) && !r.completed_at && !(r.expires_at && r.expires_at < now()));
+  const loopActive = (l) => ['queued', 'checking', 'waiting'].includes(l.state);
+
+  /** Zahlen der Reiter und Daten der Inbox (Entscheiden, Offen, Prüfungen) laden. */
+  async function loadInbox() {
+    const [dec, open, rv, ov] = await Promise.all([api('/api/feedback?status=decision'), api('/api/feedback?status=open'), api('/api/reviews'),
+      data.counted ? Promise.resolve(null) : api('/api/exhibits').catch(() => null)]);
+    if (ov) data.names = nameIndex(ov);
+    data.decision = flatten(dec);
+    data.open = flatten(open);
+    data.reviews = arr(rv.reviews);
+    data.loops = arr(rv.loops);
+    data.counted = true;
+  }
+  function drawTabs() {
+    const n = { entscheiden: data.decision.length, offen: data.open.length,
+      laufend: data.reviews.filter(isRunning).length + data.loops.filter(loopActive).length };
+    const seg = segmented(TABS.map((t) => ({ ...t, count: n[t.value] })), tab, (v) => showTab(v), 'Bereich');
+    seg.el.classList.add('dk-tabs');
+    tabsBox.replaceChildren(seg.el);
+  }
+  async function showTab(t) {
+    tab = t;
+    history.replaceState(null, '', `#pruefungen?t=${t}`);
+    drawTabs();
+    inbox?.destroy(); inbox = null;
+    clearTimeout(timer);
+    if (t === 'laufend') { overview(); return; }
+    let items = t === 'entscheiden' ? data.decision : data.open;
+    if (t === 'erledigt') {
+      body.replaceChildren(el('p.ib-note', 'Lade erledigte Punkte …'));
+      try { data.done = flatten(await api('/api/feedback?status=done&limit=3000')); } catch (e) { fail(e); return; }
+      if (!alive || tab !== t) return;
+      items = data.done;
+    }
+    inbox = mount(body, ctx, { tab: t, items, names: data.names, onChange: () => refreshInbox(true) });
+    ctx.setStatus('ok', 'verbunden');
+    poll(false, false, 60000);
+  }
+  /** Neu laden (nach einer Entscheidung oder alle 60 s): Zahlen und die Liste des Reiters, ohne Eingaben zu verlieren. */
+  async function refreshInbox(quiet = false) {
+    try { await loadInbox(); } catch (e) { if (!quiet) fail(e); return; }
+    if (!alive) return;
+    drawTabs();
+    if (tab === 'laufend') return;
+    if (tab === 'erledigt') { try { data.done = flatten(await api('/api/feedback?status=done&limit=3000')); } catch { return; } }
+    if (inbox && !inbox.editing()) inbox.update(tab === 'entscheiden' ? data.decision : tab === 'offen' ? data.open : data.done);
+    poll(false, false, 60000);
+  }
+  async function startInbox() {
+    try { await loadInbox(); } catch (e) { fail(e); return; }
+    if (!alive) return;
+    if (!tab) tab = data.decision.length ? 'entscheiden' : 'offen';
+    showTab(tab);
+  }
+
+  /** Reiter „Laufende Prüfungen“: Prüfungen (laufend, abgeschlossen) und Prüfschleifen als dichte Tabellen. */
   function overview() {
-    Promise.all([api('/api/reviews'), api('/api/feedback?status=decision')]).then(([d, dec]) => {
+    api('/api/reviews').then((d) => {
+      if (!alive || tab !== 'laufend') return;
       const loops = arr(d.loops);
-      if (!alive) return;
       const rs = arr(d.reviews);
-      head.querySelector('.lede').textContent = `${fmt.plural(rs.length, 'Prüfung', 'Prüfungen')}. Freigeben kannst du im Bereich Folien: Folien markieren, dann „Mit Gemini prüfen“ oder „Personen einladen“.`;
+      data.reviews = rs; data.loops = loops;
       const cols = [
         { key: 'title', label: 'Prüfung', render: (r) => el('a', { href: `#pruefungen?r=${r.id}` }, r.title) },
-        { key: 'project', label: 'Projekt' },
+        { key: 'project', label: 'Projekt', render: (r) => data.names.project(r.project) },
         { key: 'slides', label: 'Folien', num: true, render: (r) => `${fmt.int(r.slides)} · ${SCOPE[r.scope] ?? r.scope}` },
         { key: 'who', label: 'Prüft', render: (r) => kids(r.people ? `${fmt.plural(r.people, 'Person', 'Personen')}` : null,
           r.gemini ? `Gemini (${GEMINI_SHORT[r.gemini] ?? r.gemini}${r.gemini === 'running' && r.gemini_progress ? ` ${r.gemini_progress.done ?? 0}/${r.gemini_progress.total ?? r.slides}` : ''})` : null).join(' · ') || '–' },
@@ -100,28 +183,22 @@ export function render(root, ctx) {
             : r.completed_at && r.status !== 'closed' ? REVIEW_STATUS.completed : REVIEW_STATUS[r.status] ?? [r.status, 'outline'];
           return badge(t, tone);
         } },
-        { key: 'fb', label: 'Feedback', render: (r) => `${fmt.int(r.feedback.open)} Fehler offen · ${fmt.int(r.feedback.suggestions ?? 0)} Anregungen · ${fmt.int(r.feedback.done)} verarbeitet${r.feedback.decision ? ` · ${r.feedback.decision} Entscheidung` : ''}` },
+        { key: 'fb', label: 'Feedback', render: (r) => `${fmt.int(r.feedback.open)} offen · ${fmt.int(r.feedback.suggestions ?? 0)} Anregungen · ${fmt.int(r.feedback.done)} verarbeitet${r.feedback.decision ? ` · ${r.feedback.decision} Entscheidung` : ''}` },
         { key: 'created_at', label: 'Angelegt', render: (r) => ts(r.created_at) },
       ];
-      const decSlides = arr(dec.slides);
-      // laufend: offen, nicht abgeschlossen, Links nicht abgelaufen – oder Gemini prüft gerade; neueste zuerst
-      const now = new Date().toISOString().slice(0, 19).replace('T', ' ');
-      const running = (r) => ['queued', 'running'].includes(r.gemini)
-        || (['draft', 'open'].includes(r.status) && !r.completed_at && !(r.expires_at && r.expires_at < now));
       const newest = (a, b) => String(b.created_at ?? '').localeCompare(String(a.created_at ?? ''));
-      const live = rs.filter(running).sort(newest);
-      const done = rs.filter((r) => !running(r)).sort(newest);
-      const table = (list) => dataTable(cols, list, { onRow: (r) => { location.hash = `#pruefungen?r=${r.id}`; } });
-      body.replaceChildren(...kids(
-        card({ title: 'Laufende Prüfungen', accent: 'Laufende', sub: live.length ? 'Offen, Links gültig oder Gemini prüft gerade – neueste zuerst.' : null },
+      const live = rs.filter(isRunning).sort(newest);
+      const done = rs.filter((r) => !isRunning(r)).sort(newest);
+      const table = (list) => dataTable(cols, list, { compact: true, onRow: (r) => { location.hash = `#pruefungen?r=${r.id}`; } });
+      const sec = (title, sub, ...c) => el('section.ib-sec', el('div.ib-sec__head', el('h2', title), sub ? el('span.ib-note', sub) : null), ...c);
+      body.replaceChildren(el('div.ib-run', ...kids(
+        sec('Laufende Prüfungen', live.length ? 'Offen, Links gültig oder Gemini prüft gerade – neueste zuerst.' : null,
           live.length ? table(live) : emptyNote(rs.length ? 'Gerade läuft keine Prüfung.' : 'Noch keine Prüfung angelegt.')),
-        decSlides.length ? card({ title: 'Wartet auf deine Entscheidung', accent: 'Entscheidung',
-          sub: 'Sessions haben diese Punkte an dich übergeben. Schreib deine Vorgabe und klicke „Entscheiden“: der Punkt geht mit deiner Vorgabe zurück an die nächste Session.' }, slideGroups(decSlides)) : null,
-        loopsCard(loops),
-        done.length ? card({ title: 'Abgeschlossen und abgelaufen', accent: 'Abgeschlossen', sub: 'Abgeschlossene Prüfungen und solche, deren Links abgelaufen sind – neueste zuerst.' }, table(done)) : null));
+        loopsCard(loops, data.names),
+        done.length ? sec('Abgeschlossen und abgelaufen', 'Freigeben kannst du im Bereich Folien: Folien markieren, dann „Mit Gemini prüfen“ oder „Personen einladen“.', table(done)) : null)));
+      drawTabs();
       ctx.setStatus('ok', 'verbunden');
-      poll(rs.some((r) => ['queued', 'running'].includes(r.gemini)) || loops.some((l) => ['queued', 'checking', 'waiting'].includes(l.state)),
-        rs.some((r) => r.status !== 'closed' && r.people));
+      poll(rs.some((r) => ['queued', 'running'].includes(r.gemini)) || loops.some(loopActive), rs.some((r) => r.status !== 'closed' && r.people));
     }).catch(fail);
   }
 
@@ -153,7 +230,7 @@ export function render(root, ctx) {
       });
       const items = arr(fb.slides);
       body.replaceChildren(...kids(
-        el('p', el('a', { href: '#pruefungen' }, '← Alle Prüfungen')),
+        el('p', el('a', { href: '#pruefungen?t=laufend' }, '← Alle Prüfungen')),
         r.gemini ? geminiCard(r) : null,
         card({ title: 'Personen', accent: 'Personen', tools: el('div.row', closeBtn, purgeBtn),
           sub: people.length ? `Jede Person hat ihren eigenen Link; ihr Name steht an allen ihren Beiträgen.${r.published ? ' Die Prüfung ist veröffentlicht; Beiträge erscheinen hier nach spätestens einer Minute.' : ' Die Links gehen in Betrieb, sobald die Prüfung veröffentlicht ist (nach einer Gemini-Vorprüfung wartet sie auf deren Ende).'}` : 'Diese Prüfung läuft ohne Personen, nur mit Gemini.' },
@@ -225,7 +302,11 @@ export function render(root, ctx) {
 
   /** Solange Gemini prüft, alle 5 s neu laden. */
   // Gemini prüft: alle 5 s; offene Prüfung mit Personen: alle 30 s (Fortschritt und Beiträge kommen über den Sync)
-  function poll(running, people = false) { clearTimeout(timer); if (alive && (running || people)) timer = setTimeout(() => refresh(running ? 5000 : 30000), running ? 5000 : 30000); }
+  function poll(running, people = false, every = 0) {
+    clearTimeout(timer);
+    const ms = running ? 5000 : people ? 30000 : every;
+    if (alive && ms) timer = setTimeout(() => refresh(ms), ms);
+  }
   // Nicht neu zeichnen, solange jemand in ein Feld schreibt (sonst verliert das Feld den Fokus und der Text geht verloren)
   function editing() {
     const a = document.activeElement;
@@ -239,8 +320,8 @@ export function render(root, ctx) {
   }
   function load() {
     clearTimeout(timer);
-    if (rid) detail(); else overview();
+    if (rid) detail(); else if (tab === 'laufend') overview(); else refreshInbox(true);
   }
-  load();
-  return () => { alive = false; clearTimeout(timer); };
+  if (rid) detail(); else startInbox();
+  return () => { alive = false; clearTimeout(timer); inbox?.destroy(); };
 }

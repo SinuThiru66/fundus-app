@@ -41,11 +41,14 @@ from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import quote
 
+import fundus.log
 from fundus import config as _config
 from fundus import projects as _projects
 from fundus.layout import CATEGORIES, FOLDER_SLUGS, folder_slug
 from fundus.projects import titles as project_titles
 from fundus.store import ITEM_KINDS, Store, norm_url, slug as _slug
+
+log = fundus.log.get(__name__)
 
 KINDS = ("slide", "chart", "poster", "section")
 STATUSES = ("draft", "final", "presented")
@@ -410,7 +413,7 @@ def extract(html: str) -> dict:
         p.feed(html)
         p.close()
     except Exception:   # malformed markup: keep what was parsed
-        pass
+        log.debug("slide markup could not be fully parsed, keeping what was parsed", exc_info=True)
     p._end_src_item()
     for f in reversed(p.stack):   # unclosed <svg> at the end of malformed markup
         if f.get("svgkind"):
@@ -479,6 +482,7 @@ def _density_mod():
         import density   # noqa: F401
         return density
     except Exception:
+        log.debug("density module of the slide skill unavailable", exc_info=True)
         return None
 
 
@@ -492,7 +496,7 @@ def density_facts(d: dict | None) -> dict | None:
         try:
             level, reasons, _ = mod.verdict(d)
         except Exception:
-            pass
+            log.debug("density verdict failed, verdict stays n/a", exc_info=True)
     out = {"verdict": level, "reasons": reasons[:4]}
     for k in ("fit", "fmed", "words", "units", "claims"):
         if d.get(k) is not None:
@@ -516,6 +520,7 @@ def dom_facts(dom: str) -> tuple[float | None, dict | None]:
             m2 = re.search(r'data-density="([^"]*)"', dom or "")
             d = json.loads(_h.unescape(m2.group(1))) if m2 else None
     except Exception:
+        log.debug("density data of the page unreadable", exc_info=True)
         d = None
     return fit, density_facts(d)
 
@@ -583,6 +588,7 @@ def make_preview(store: Store, png_sha: str) -> tuple[bool, str | None]:
                 tmp.replace(out)
             return True, _palette_from_pixels(im)
     except Exception:
+        log.warning("preview could not be made from the stored PNG", exc_info=True)
         return False, None
 
 
@@ -810,21 +816,89 @@ def match_documents(store: Store, text: str) -> list[int]:
 _URL = re.compile(r"""https?://[^\s,;()<>"']+""")
 
 
+def _doi(v) -> str | None:
+    """A bare DOI ('10.1234/abc') from a DOI, 'doi:…' or doi.org URL."""
+    m = re.search(r"10\.\d{4,9}/\S+", str(v or ""))
+    return m.group(0).rstrip(".,;") if m else None
+
+
+def _authors(v) -> str | None:
+    """Authors as one string: a list (strings or {first, last}/{name}) is joined with '; '."""
+    if isinstance(v, (list, tuple)):
+        names = []
+        for a in v:
+            if isinstance(a, dict):
+                a = a.get("name") or ", ".join(x for x in (a.get("last") or a.get("lastName"), a.get("first") or a.get("firstName")) if x)
+            if str(a or "").strip():
+                names.append(" ".join(str(a).split()))
+        v = "; ".join(names)
+    v = " ".join(str(v or "").split())
+    return v[:500] or None
+
+
+def source_locator(src: dict) -> str | None:
+    """Where in the source a slide cites it (zrag cite: `locator`; also `page`/`at`): a page ('S. 12') or a timestamp in a
+    video/audio ('bei 03:15'). Bare numbers are pages, MM:SS / H:MM:SS are timestamps; anything else is kept as written."""
+    raw = src.get("locator") or src.get("page") or src.get("at")
+    loc = " ".join(str(raw or "").split())[:60]
+    if not loc:
+        return None
+    if re.fullmatch(r"\d{1,2}(:\d{2}){1,2}", loc):
+        return f"bei {loc}"
+    if re.fullmatch(r"\d+(\s*[-–]\s*\d+)?", loc):
+        return f"S. {loc}"
+    return loc
+
+
+_LOC_EV = re.compile(r"\s·\s(?:Fundstelle|locator):\s*(.+)$")
+
+
+def link_locator(evidence: str | None) -> str | None:
+    """The locator compute_links stored in an exhibit_link evidence ('fundus-sources in the slide · Fundstelle: S. 12')."""
+    m = _LOC_EV.search(evidence or "")
+    return m.group(1).strip() if m else None
+
+
 def source_documents(store: Store, src: dict) -> list[int]:
     """Fundus documents for a source listed in a slide (fundus-sources): the existing one per URL, else a new document
-    (title, url, publisher, published). A url field holding several URLs yields one document each; text around them is
-    ignored. Without a URL only an exact title match is used – no guessing."""
+    (title, url, publisher, published, doi, authors, journal, zotero_key – the fields `zrag cite` writes). A url field
+    holding several URLs yields one document each; text around them is ignored. Without a URL, a DOI gives
+    https://doi.org/<doi>; a Zotero key finds the document already filed under it, else creates one. Without any of
+    these only an exact title match is used – no guessing. Existing documents get empty bibliographic fields filled."""
+    doi = _doi(src.get("doi"))
+    zkey = re.sub(r"[^A-Za-z0-9]", "", str(src.get("zotero_key") or ""))[:20] or None
     raw = str(src.get("url") or "").strip()
     urls = list(dict.fromkeys(u.rstrip(".") for u in _URL.findall(raw)))
+    if not urls and doi:
+        urls = [f"https://doi.org/{doi}"]
     title = " ".join(str(src.get("title") or "").split())[:300]
+    biblio = {k: v for k, v in {"doi": doi, "authors": _authors(src.get("authors")),
+                                "journal": " ".join(str(src.get("journal") or "").split())[:300] or None,
+                                "zotero_key": zkey}.items() if v}
+    if not urls and zkey:
+        row = store.db.execute("SELECT * FROM document WHERE zotero_key = ? ORDER BY id LIMIT 1", (zkey,)).fetchone()
+        if row is not None:
+            store._fill("document", "id", row["id"], row, biblio)
+            return [row["id"]]
+        if title:
+            fields = {**biblio, **{k: str(src[k])[:200] for k in ("published",) if src.get(k)}}
+            if src.get("note"):
+                fields["notes"] = str(src["note"])[:500]
+            return [store.document(title, publisher=(str(src["publisher"])[:200] if src.get("publisher") else None), **fields)]
     out = []
     for url in urls:
-        row = store.db.execute("SELECT id FROM document WHERE url_key = ?", (norm_url(url),)).fetchone()
-        if row:
-            out.append(row[0])
+        row = store.db.execute("SELECT * FROM document WHERE url_key = ? ORDER BY id LIMIT 1", (norm_url(url),)).fetchone()
+        if row is None and zkey:
+            row = store.db.execute("SELECT * FROM document WHERE zotero_key = ? ORDER BY id LIMIT 1", (zkey,)).fetchone()
+        if row is None and doi:
+            row = store.db.execute("SELECT * FROM document WHERE lower(doi) = lower(?) ORDER BY id LIMIT 1", (doi,)).fetchone()
+        if row is not None:
+            if biblio:
+                store._fill("document", "id", row["id"], row, biblio)
+            out.append(row["id"])
             continue
         host = re.sub(r"^www\.", "", re.sub(r"^https?://", "", url).split("/")[0])
-        fields = {k: str(src[k])[:200] for k in ("published",) if src.get(k)}
+        fields = {**biblio, **{k: str(src[k])[:200] for k in ("published",) if src.get(k)}}
         if src.get("note"):
             fields["notes"] = str(src["note"])[:500]
         out.append(store.document(title or host, url=url, publisher=(str(src["publisher"])[:200] if src.get("publisher") else None), **fields))
@@ -851,9 +925,20 @@ def compute_links(store: Store, ex: dict, script_text: str | None = None) -> lis
         key = iid if kind == "series" else int(iid)
         if store.db.execute(f"SELECT 1 FROM {kind} WHERE id = ?", (key,)).fetchone():
             out.setdefault((kind, iid, "data"), "explicit Fundus reference")
+    cited: dict[str, list[str]] = {}
     for src in ex.get("source_list") or []:
+        loc = source_locator(src)
         for did in source_documents(store, src):
-            out.setdefault(("document", str(did), "source"), "fundus-sources in the slide")
+            locs = cited.setdefault(str(did), [])
+            if loc and loc not in locs:
+                locs.append(loc)
+    for did, locs in cited.items():          # one link per document; all places the slide cites it in
+        ev = "fundus-sources in the slide" + (f" · Fundstelle: {'; '.join(locs)}" if locs else "")
+        key = ("document", did, "source")
+        if key in out and locs:
+            out[key] = _clip(out[key], 100) + f" · Fundstelle: {'; '.join(locs)}"
+        else:
+            out.setdefault(key, ev)
     for r in ex.get("fundus_refs") or []:
         m = re.fullmatch(r"([a-z]+)[:#]([\w.-]+)", r.strip().lower())
         if not m or m.group(1) not in REF_KINDS:
@@ -1160,7 +1245,8 @@ def set_info(store: Store, row) -> dict:
                                         (row["id"],)).fetchone()[0],
            "favorites": store.db.execute("SELECT count(*) FROM exhibit WHERE set_id = ? AND favorite_at IS NOT NULL "
                                          "AND archived_at IS NULL", (row["id"],)).fetchone()[0],
-           "updated_at": max(upd or "", row["updated_at"] or "") or None}
+           "updated_at": max(upd or "", row["updated_at"] or "") or None,
+           "created_at": row["created_at"]}   # portal: sets follow the project order (A–Z, newest first …)
     lk = _locks.set_lock(store, row["id"])
     if lk:
         out["locked"] = lk
@@ -1611,6 +1697,13 @@ def register(store: Store, html=None, png=None, script=None, project: str | None
             except _locks.Locked as e:
                 return {"exhibit_id": row["id"] if row is not None else None, "project": project, "set_id": set_id, "slug": slug,
                         "version": row["current_version"] if row is not None else None, "status": "locked", "note": str(e)}
+            if row is not None:     # shared project (0.3.5): lock the slide in the team register before the new version
+                from fundus import team as _team
+                refused = _team.hook_before_version(store, row["id"], actor=caller or actor)
+                if refused:
+                    return {"exhibit_id": row["id"], "project": project, "set_id": set_id, "slug": slug,
+                            "version": row["current_version"], "status": "locked_by_team", "note": refused.get("message"),
+                            "locked_by": refused.get("by"), "since": refused.get("since")}
         frozen = dup is not None and _locks.exhibit_lock(store, dup["exhibit_id"])
         if dup is not None:
             eid, n = dup["exhibit_id"], dup["n"]
@@ -1661,6 +1754,9 @@ def register(store: Store, html=None, png=None, script=None, project: str | None
         recompute(store, [eid])
         set_slug = store.db.execute("SELECT slug FROM exhibit_set WHERE id = (SELECT set_id FROM exhibit WHERE id = ?)",
                                     (eid,)).fetchone()[0]
+    if status in ("new_exhibit", "new_version"):
+        from fundus import team as _team
+        _team.hook_after_version(store, eid)
     return {"exhibit_id": eid, "project": project, "set": set_slug, "set_id": set_id, "slug": slug, "version": n,
             "status": status, "deck": deck,
             "kind": kind, "palette": palette, "script": str(spath) if spath else None}
@@ -1703,7 +1799,7 @@ def _extract_svg(svg: str) -> dict:
     try:
         p.feed(svg)
     except Exception:
-        pass
+        log.debug("SVG could not be fully parsed, keeping what was parsed", exc_info=True)
     parts = list(dict.fromkeys(p.parts))
     body = " ".join(parts)
     return {"eyebrow": "", "title": parts[0] if parts else "", "meta": "", "chart_heads": [], "labels": parts[1:200],
@@ -1977,7 +2073,8 @@ def get(store: Store, ref, include_internal: bool = False, project: str | None =
             r = store.db.execute("SELECT d.title, p.name FROM document d LEFT JOIN publisher p ON p.id = d.publisher_id "
                                  "WHERE d.id = ?", (int(tid),)).fetchone()
             lab = f"{r[1] + ': ' if r and r[1] else ''}{r[0]}" if r else None
-        links.append({"role": role, "kind": k, "id": tid, "label": _clip(lab, 140) if lab else None, "evidence": _clip(ev, 120)})
+        links.append({"role": role, "kind": k, "id": tid, "label": _clip(lab, 140) if lab else None, "evidence": _clip(ev, 120),
+                      "locator": link_locator(ev) if k == "document" else None})
     out["links"] = [{k: v for k, v in l.items() if v} for l in links]
     if script and cur is not None:
         sv = next((v for v in reversed(vs) if v["script_sha"]), None)
@@ -2001,7 +2098,7 @@ def get(store: Store, ref, include_internal: bool = False, project: str | None =
     from fundus import locks as _locks
     if "archived_at" in row.keys() and row["archived_at"]:
         out["archived"] = {"at": row["archived_at"], "by": row["archived_by"],
-                           "hint": "in the archive: findable, not listed in its project – fundus_exhibit_archive(action='unarchive') lists it again"}
+                           "hint": "in the archive: findable, not listed in its project – fundus_exhibit_manage(action='unarchive') lists it again"}
     if "favorite_at" in row.keys() and row["favorite_at"]:
         out["favorite"] = {"at": row["favorite_at"], "by": row["favorite_by"]}
     if row["project"] == TRASH_PROJECT:      # in the trash: say where it came from and how to get it back
@@ -2009,10 +2106,10 @@ def get(store: Store, ref, include_internal: bool = False, project: str | None =
                              "json_each(trash.exhibits) j WHERE j.value = ?) ORDER BY id DESC LIMIT 1", (eid,)).fetchone()
         if t:
             out["trashed"] = {"trash_id": t["id"], "from": t["ref"], "purged_after": t["expires_at"],
-                              "hint": "in the trash – fundus_exhibit_trash(action='restore', trash_id=…) brings it back"}
+                              "hint": "in the trash – fundus_exhibit_manage(action='restore', refs=[trash_id]) brings it back"}
     lk = _locks.exhibit_lock(store, eid)
     if lk:
-        out["locked"] = {**lk, "hint": "archived: no new version, no move – copy it to work on it (fundus_exhibit_copy)"}
+        out["locked"] = {**lk, "hint": "archived: no new version, no move – copy it to work on it (fundus_exhibit_manage(action='copy'))"}
     rl = _locks.review_locks(store, [eid]).get(eid)
     if rl:
         out["in_review"] = rl            # frozen while these reviews run (no new version until they end)
@@ -2060,10 +2157,12 @@ def _gallery_sets(store: Store, project: str) -> list[dict]:
 
 def gallery(store: Store, project: str | None = None, set_ref: str | None = None) -> dict:
     """Data of the web gallery / portal. Without project: one row per project (own title, slides, versions, decks, internal, sharing)
-    with its slide sets [{id, slug, title, sharing, is_default, exhibits, versions, folders, updated_at}]. With project:
+    with its slide sets [{id, slug, title, sharing, is_default, exhibits, versions, folders, updated_at}] and its assigned
+    datasets [{id, ref, slug, title, kind, icon, folder, position, visibility}] (fundus.project_data; projects that only
+    hold data are listed too, unless they are in the trash). With project:
     its sets, its slides (current version: preview/PNG/HTML URLs, density verdict, sharing state, set_id) and its decks in
-    slide order (each with the set_id of its slides) – only those of one set when set_ref (id or slug) is given. Admin
-    view: internal exhibits are included and marked."""
+    slide order (each with the set_id of its slides) – only those of one set when set_ref (id or slug) is given – and its
+    datasets (project_data.project_datasets briefs). Admin view: internal exhibits are included and marked."""
     pol = policy(store)
     if not project:
         vers = dict(store.db.execute("SELECT e.project, count(*) FROM exhibit_version v JOIN exhibit e ON e.id = v.exhibit_id "
@@ -2087,10 +2186,22 @@ def gallery(store: Store, project: str | None = None, set_ref: str | None = None
             if pr not in seen and pr != TRASH_PROJECT:
                 out.append({"project": pr, "title": names.get(pr), "sharing": proj.get(pr), "exhibits": 0, "versions": 0, "decks": 0, "internal": 0,
                             "released": 0, "updated_at": None, "sets": _gallery_sets(store, pr)})
+        from fundus import project_data
+        data = project_data.sidebar(store)               # assigned datasets: listed below the slide sets
+        for pr in project_data.data_only_projects(store):   # projects that so far only hold data
+            if pr not in seen:
+                out.append({"project": pr, "title": names.get(pr), "sharing": proj.get(pr), "exhibits": 0, "versions": 0, "decks": 0,
+                            "internal": 0, "released": 0, "updated_at": None, "sets": []})
         made = _projects.created(store)
+        from fundus import team as _team
+        teams = _team.project_roles(store)        # shared projects (0.3.5): {project: role}
         for o in out:
             o["created_at"] = made.get(o["project"])
-        return {"policy": pol, "project_sort": _projects.get_sort(store), "projects": out}
+            o["datasets"] = data.get(o["project"], [])
+            if o["project"] in teams:
+                o["team"], o["team_role"] = True, teams[o["project"]]
+        return {"policy": pol, "project_sort": _projects.get_sort(store), "project_pins": _projects.get_pins(store),
+                "set_favorites": _projects.get_set_favorites(store), "projects": out}
     p = _slug(project)
     sel = resolve_set(store, set_ref, p)["id"] if set_ref not in (None, "") else None
     rows = store.db.execute(
@@ -2100,7 +2211,9 @@ def gallery(store: Store, project: str | None = None, set_ref: str | None = None
         "AND x.archived_at IS NULL"          # archived slides: only in the archive view and in searches (fundus.archive)
         + (" AND x.set_id = ?" if sel else "") +
         " ORDER BY coalesce(v.created_at, x.updated_at, x.created_at) DESC, x.id DESC", (p, *([sel] if sel else []))).fetchall()
-    if not rows and not sel and not store.db.execute("SELECT 1 FROM exhibit_set WHERE project = ?", (p,)).fetchone():
+    from fundus import project_data
+    data = project_data.project_datasets(store, p)       # the project's data (portal: section "Daten" below the slides)
+    if not rows and not sel and not data and not store.db.execute("SELECT 1 FROM exhibit_set WHERE project = ?", (p,)).fetchone():
         raise LookupError(f"no exhibits in project '{project}'")
     from fundus import locks as _locks
     lks = _locks.states(store, p)
@@ -2136,9 +2249,15 @@ def gallery(store: Store, project: str | None = None, set_ref: str | None = None
         e["set_id"] = max(e.pop("_sets").items(), key=lambda kv: kv[1])[0]
     dl = [e for e in decks.values() if sel is None or e["set_id"] == sel]
     from fundus import decks as _decks
-    return {"policy": pol, "project": p, "title": project_titles(store).get(p), "sharing": project_sharing(store).get(p),
-            "sets": _gallery_sets(store, p), "sequences": _decks.gallery_sequences(store, p, sel),
-            "set": sel, "exhibits": items, "decks": sorted(dl, key=lambda e: e["updated_at"] or "", reverse=True)}
+    from fundus import team as _team
+    tinfo = _team.gallery_info(store, p, items)  # shared project (0.3.5): lock state per slide (adds it["team"])
+    out = {"policy": pol, "project": p, "title": project_titles(store).get(p), "sharing": project_sharing(store).get(p),
+           "sets": _gallery_sets(store, p), "sequences": _decks.gallery_sequences(store, p, sel),
+           "set": sel, "exhibits": items, "decks": sorted(dl, key=lambda e: e["updated_at"] or "", reverse=True),
+           "datasets": data}
+    if tinfo:
+        out["team"] = tinfo
+    return out
 
 
 def summary_fields(store: Store, row) -> dict:

@@ -31,6 +31,7 @@ from nacl.signing import SigningKey, VerifyKey
 from nacl.exceptions import BadSignatureError, CryptoError as NaclCryptoError
 
 MAGIC = b"FUNDUSCLOUD1\n"
+MAGIC2 = b"FUNDUSCLOUD2\n"     # format 2 (0.3.5): hybrid post-quantum seal + dual signature, see fundus/pq_crypto.py
 CHUNK = 64 * 1024
 # Argon2id parameters per version. Raise by adding a version; accounts keep theirs (stored in the cloud record and the
 # local identity), sign-in tries the newest first and then the older ones.
@@ -92,15 +93,25 @@ def derive(password: str, email: str, params: dict | None = None) -> tuple[str, 
 
 
 # ---------------------------------------------------------------- identity
-def new_identity() -> dict:
-    """Fresh key pairs (private parts as base64)."""
+def new_identity(pq: bool = True) -> dict:
+    """Fresh key pairs (private parts as base64). Since 0.3.5 with the post-quantum pairs (ML-KEM-768, ML-DSA-65)."""
     box, sign = PrivateKey.generate(), SigningKey.generate()
     pub = {"box_pk": b64(bytes(box.public_key)), "sign_pk": b64(bytes(sign.verify_key))}
-    return {"box_sk": b64(bytes(box)), "sign_seed": b64(bytes(sign)), **pub, "fingerprint": fingerprint(pub["box_pk"], pub["sign_pk"])}
+    ident = {"box_sk": b64(bytes(box)), "sign_seed": b64(bytes(sign)), **pub, "fingerprint": fingerprint(pub["box_pk"], pub["sign_pk"])}
+    return add_pq(ident) if pq else ident
+
+
+def add_pq(ident: dict, keys: dict | None = None) -> dict:
+    """ident with post-quantum keys (new ones unless keys given) and the version-2 fingerprint over all four keys."""
+    from fundus import pq_crypto
+    k = keys or pq_crypto.new_pq_keys()
+    out = {**ident, **{n: k[n] for n in ("kem_sk", "kem_pk", "dsa_seed", "dsa_pk")}}
+    out["fingerprint_pq"] = pq_crypto.fingerprint2(out["box_pk"], out["sign_pk"], out["kem_pk"], out["dsa_pk"])
+    return out
 
 
 def public_part(ident: dict) -> dict:
-    return {k: ident[k] for k in ("box_pk", "sign_pk", "fingerprint")}
+    return {k: ident[k] for k in ("box_pk", "sign_pk", "fingerprint", "kem_pk", "dsa_pk", "fingerprint_pq") if k in ident}
 
 
 def _secret_blob(ident: dict) -> bytes:
@@ -189,53 +200,136 @@ def open_key(sealed: str, ident: dict) -> bytes:
         raise CryptoError("Paketschlüssel nicht für diesen Empfänger") from e
 
 
-def encrypt_file(src, dst, header: dict, ident: dict, recipients: dict[str, str], progress=None) -> dict:
+def _pkg_seal_context(pid: str, uid: str) -> bytes:
+    return f"fundus-pkg-v2|{pid}|{uid}".encode()
+
+
+def stream_encrypt(fin, fout, key: bytes, ad: bytes, size: int, progress=None) -> None:
+    """XChaCha20-Poly1305 secretstream over fin in CHUNK blocks: writes stream header + (u32 length | ciphertext)*."""
+    state = sb.crypto_secretstream_xchacha20poly1305_state()
+    fout.write(sb.crypto_secretstream_xchacha20poly1305_init_push(state, key))
+    done = 0
+    chunk = fin.read(CHUNK)
+    while True:
+        nxt = fin.read(CHUNK) if chunk else b""
+        tag = (sb.crypto_secretstream_xchacha20poly1305_TAG_FINAL if not nxt
+               else sb.crypto_secretstream_xchacha20poly1305_TAG_MESSAGE)
+        ct = sb.crypto_secretstream_xchacha20poly1305_push(state, chunk, ad, tag)
+        fout.write(struct.pack(">I", len(ct)) + ct)
+        done += len(chunk)
+        if progress:
+            progress(done, size)
+        if not nxt:
+            break
+        chunk = nxt
+
+
+def stream_decrypt(fin, fout, key: bytes, ad: bytes, size: int | None, progress=None) -> str:
+    """Counterpart of stream_encrypt (fin positioned at the stream header). Returns the hex SHA-256 of the plaintext;
+    raises CryptoError on tampering, truncation or trailing data."""
+    state = sb.crypto_secretstream_xchacha20poly1305_state()
+    h = hashlib.sha256()
+    done, final = 0, False
+    sheader = fin.read(sb.crypto_secretstream_xchacha20poly1305_HEADERBYTES)
+    try:
+        sb.crypto_secretstream_xchacha20poly1305_init_pull(state, sheader, key)
+    except Exception as e:                       # noqa: BLE001 – libsodium raises various types
+        raise CryptoError("Stromkopf ungültig") from e
+    while True:
+        lb = fin.read(4)
+        if not lb:
+            break
+        if final:
+            raise CryptoError("Daten nach dem letzten Block")
+        (n,) = struct.unpack(">I", lb)
+        if n > CHUNK + sb.crypto_secretstream_xchacha20poly1305_ABYTES:
+            raise CryptoError("Block zu gross")
+        ct = fin.read(n)
+        try:
+            pt, tag = sb.crypto_secretstream_xchacha20poly1305_pull(state, ct, ad)
+        except Exception as e:                   # noqa: BLE001
+            raise CryptoError("Block verändert oder falscher Schlüssel") from e
+        fout.write(pt)
+        h.update(pt)
+        done += len(pt)
+        if progress:
+            progress(done, size or done)
+        final = tag == sb.crypto_secretstream_xchacha20poly1305_TAG_FINAL
+    if not final:
+        raise CryptoError("Paket unvollständig (letzter Block fehlt)")
+    if size is not None and done != size:
+        raise CryptoError("Prüfsumme stimmt nicht")
+    return h.hexdigest()
+
+
+def encrypt_file(src, dst, header: dict, ident: dict, recipients: dict, progress=None) -> dict:
     """Encrypt src to dst. header: package id, sender uid/email, created … (sha256, size, fingerprint and recipients are
-    added here). recipients: {uid: box_pk}. Returns {"header": signed header, "sealed": {uid: sealed K}}."""
+    added here). recipients: {uid: box_pk} (classic) or {uid: {box_pk, kem_pk}}. When the sender and EVERY recipient have
+    post-quantum keys the package is format 2 (hybrid seal per recipient, Ed25519 + ML-DSA-65 signature); otherwise
+    format 1 as before. Returns {"header", "signature", "sealed": {uid: sealed K}} (format 2: sealed K is a JSON string)."""
+    from fundus import pq_crypto as pq
     src, dst = Path(src), Path(dst)
     size = src.stat().st_size
+    pubs = {uid: (r if isinstance(r, dict) else {"box_pk": r}) for uid, r in recipients.items()}
+    fmt = 2 if pq.has_pq(ident) and all(p.get("kem_pk") for p in pubs.values()) else 1
     hdr = {**header, "size": size, "sha256": sha256_file(src), "sender_fingerprint": ident["fingerprint"],
-           "recipients": sorted(recipients), "chunk": CHUNK, "format": 1}
+           "recipients": sorted(recipients), "chunk": CHUNK, "format": fmt}
+    if fmt == 2:
+        hdr["alg"] = {"kem": pq.KEM_ALG, "sig": pq.SIG_ALG}
     hbytes = _canon(hdr)
-    sig = SigningKey(unb64(ident["sign_seed"])).sign(hbytes).signature
+    if fmt == 2:
+        sigobj = pq.sign(hbytes, ident, "package")
+        sig = _canon(sigobj)
+        prefix = MAGIC2 + struct.pack(">I", len(hbytes)) + hbytes + struct.pack(">I", len(sig)) + sig
+    else:
+        sig = SigningKey(unb64(ident["sign_seed"])).sign(hbytes).signature
+        prefix = MAGIC + struct.pack(">I", len(hbytes)) + hbytes + sig
     key = sb.crypto_secretstream_xchacha20poly1305_keygen()
-    state = sb.crypto_secretstream_xchacha20poly1305_state()
-    sheader = sb.crypto_secretstream_xchacha20poly1305_init_push(state, key)
     ad = hashlib.sha256(hbytes).digest()
-    done = 0
     with open(src, "rb") as fin, open(dst, "wb") as fout:
-        fout.write(MAGIC + struct.pack(">I", len(hbytes)) + hbytes + sig + sheader)
-        chunk = fin.read(CHUNK)
-        while True:
-            nxt = fin.read(CHUNK) if chunk else b""
-            tag = (sb.crypto_secretstream_xchacha20poly1305_TAG_FINAL if not nxt
-                   else sb.crypto_secretstream_xchacha20poly1305_TAG_MESSAGE)
-            ct = sb.crypto_secretstream_xchacha20poly1305_push(state, chunk, ad, tag)
-            fout.write(struct.pack(">I", len(ct)) + ct)
-            done += len(chunk)
-            if progress:
-                progress(done, size)
-            if not nxt:
-                break
-            chunk = nxt
-    sealed = {uid: seal_key(key, pk) for uid, pk in recipients.items()}
-    return {"header": hdr, "signature": b64(sig), "sealed": sealed}
+        fout.write(prefix)
+        stream_encrypt(fin, fout, key, ad, size, progress)
+    pid = str(header.get("package_id") or "")
+    if fmt == 2:
+        sealed = {uid: json.dumps(pq.seal(key, p, _pkg_seal_context(pid, uid))) for uid, p in pubs.items()}
+        signature = sig.decode()
+    else:
+        sealed = {uid: seal_key(key, p["box_pk"]) for uid, p in pubs.items()}
+        signature = b64(sig)
+    return {"header": hdr, "signature": signature, "sealed": sealed}
 
 
 def read_header(path) -> tuple[dict, bytes, bytes]:
-    """(header, header bytes, signature) of an encrypted package, without verifying."""
+    """(header, header bytes, signature) of an encrypted package, without verifying. Format 1: signature = 64 raw bytes;
+    format 2: signature = canonical JSON of the dual signature."""
+    hdr, hbytes, sig, _ = _read_prefix(path)
+    return hdr, hbytes, sig
+
+
+def _read_prefix(path) -> tuple[dict, bytes, bytes, int]:
     with open(path, "rb") as f:
-        if f.read(len(MAGIC)) != MAGIC:
+        magic = f.read(len(MAGIC))
+        if magic not in (MAGIC, MAGIC2):
             raise CryptoError("kein Fundus-Cloud-Paket")
         (n,) = struct.unpack(">I", f.read(4))
         if n > 1 << 20:
             raise CryptoError("Paketkopf zu gross")
         hbytes = f.read(n)
-        sig = f.read(64)
+        if magic == MAGIC2:
+            (m,) = struct.unpack(">I", f.read(4))
+            if m > 1 << 16:
+                raise CryptoError("Signatur zu gross")
+            sig = f.read(m)
+        else:
+            sig = f.read(64)
+        pos = f.tell()
     try:
-        return json.loads(hbytes), hbytes, sig
+        hdr = json.loads(hbytes)
     except ValueError as e:
         raise CryptoError("Paketkopf unlesbar") from e
+    if hdr.get("format", 1) != (2 if magic == MAGIC2 else 1):
+        raise CryptoError("Paketformat und Kopf widersprechen sich")
+    return hdr, hbytes, sig, pos
 
 
 def verify_header(hbytes: bytes, sig: bytes, sign_pk: str) -> None:
@@ -245,48 +339,38 @@ def verify_header(hbytes: bytes, sig: bytes, sign_pk: str) -> None:
         raise CryptoError("Signatur ungültig: das Paket stammt nicht vom erwarteten Absender oder wurde verändert") from e
 
 
-def decrypt_file(src, dst, ident: dict, sealed_key: str, sender_sign_pk: str, progress=None) -> dict:
-    """Verify the header signature against sender_sign_pk, decrypt src to dst, check size and SHA-256. Returns the header.
-    On any failure dst is removed and CryptoError raised."""
+def decrypt_file(src, dst, ident: dict, sealed_key: str, sender, progress=None) -> dict:
+    """Verify the header signature, decrypt src to dst, check size and SHA-256. Returns the header. sender: the sender's
+    sign_pk (classic) or its public keys {sign_pk, dsa_pk?}. A sender with post-quantum keys must send format 2 – a format-1
+    package from such a sender is refused (downgrade). On any failure dst is removed and CryptoError raised."""
+    from fundus import pq_crypto as pq
     src, dst = Path(src), Path(dst)
-    hdr, hbytes, sig = read_header(src)
-    verify_header(hbytes, sig, sender_sign_pk)
-    key = open_key(sealed_key, ident)
+    pub = sender if isinstance(sender, dict) else {"sign_pk": sender}
+    hdr, hbytes, sig, pos = _read_prefix(src)
+    fmt = hdr.get("format", 1)
+    if fmt == 2:
+        try:
+            sigobj = json.loads(sig)
+        except ValueError as e:
+            raise CryptoError("Signatur unlesbar") from e
+        pq.verify(hbytes, sigobj, pub, "package")
+        try:
+            sealed = json.loads(sealed_key)
+        except (ValueError, TypeError) as e:
+            raise CryptoError("Paketschlüssel unlesbar") from e
+        key = pq.open_sealed(sealed, ident, _pkg_seal_context(str(hdr.get("package_id") or ""), str(ident.get("uid") or "")))
+    else:
+        if pub.get("dsa_pk"):
+            raise CryptoError("Herabstufung erkannt: der Absender hat quantensichere Schlüssel, das Paket ist aber "
+                              "nur klassisch gesichert")
+        verify_header(hbytes, sig, pub["sign_pk"])
+        key = open_key(sealed_key, ident)
     ad = hashlib.sha256(hbytes).digest()
-    state = sb.crypto_secretstream_xchacha20poly1305_state()
-    h = hashlib.sha256()
-    done, final = 0, False
     try:
         with open(src, "rb") as fin, open(dst, "wb") as fout:
-            fin.seek(len(MAGIC) + 4 + len(hbytes) + 64)
-            sheader = fin.read(sb.crypto_secretstream_xchacha20poly1305_HEADERBYTES)
-            try:
-                sb.crypto_secretstream_xchacha20poly1305_init_pull(state, sheader, key)
-            except Exception as e:                       # noqa: BLE001 – libsodium raises various types
-                raise CryptoError("Stromkopf ungültig") from e
-            while True:
-                lb = fin.read(4)
-                if not lb:
-                    break
-                if final:
-                    raise CryptoError("Daten nach dem letzten Block")
-                (n,) = struct.unpack(">I", lb)
-                if n > CHUNK + sb.crypto_secretstream_xchacha20poly1305_ABYTES:
-                    raise CryptoError("Block zu gross")
-                ct = fin.read(n)
-                try:
-                    pt, tag = sb.crypto_secretstream_xchacha20poly1305_pull(state, ct, ad)
-                except Exception as e:                   # noqa: BLE001
-                    raise CryptoError("Block verändert oder falscher Schlüssel") from e
-                fout.write(pt)
-                h.update(pt)
-                done += len(pt)
-                if progress:
-                    progress(done, hdr.get("size") or done)
-                final = tag == sb.crypto_secretstream_xchacha20poly1305_TAG_FINAL
-        if not final:
-            raise CryptoError("Paket unvollständig (letzter Block fehlt)")
-        if done != hdr.get("size") or h.hexdigest() != hdr.get("sha256"):
+            fin.seek(pos)
+            sha = stream_decrypt(fin, fout, key, ad, hdr.get("size"), progress)
+        if sha != hdr.get("sha256"):
             raise CryptoError("Prüfsumme stimmt nicht")
     except BaseException:
         dst.unlink(missing_ok=True)

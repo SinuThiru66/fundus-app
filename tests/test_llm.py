@@ -51,7 +51,8 @@ def test_defaults_are_the_reference_install(cfg):
     s = config.llm_settings()
     assert s == {"enabled": True, "url": "http://localhost:11434", "api": "ollama", "api_key": None,
                  "model_text": "gemma4:26b", "model_vision": "gemma4:26b", "model_embed": "qwen3-embedding:8b",
-                 "embed_dim": 1024, "num_ctx": 262144}
+                 "embed_dim": 1024, "num_ctx": 262144, "embed_url": "http://localhost:11434", "no_think": False,
+                 "priority": None, "priority_interactive": None}
     v = config.vertex_settings()
     assert v["project"] == "fundus-review" and v["location"] == "global" and v["models"] is None
     assert v["key_file"].endswith("fundus-review-sa.json")
@@ -127,6 +128,29 @@ def test_openai_chat_json_schema_and_fallbacks(cfg, monkeypatch):
     assert "JSON schema" in r["body"]["messages"][0]["content"]       # schema in the prompt when not enforced
     chat.complete("sys", "user", schema)                                # the working format is remembered
     assert calls[-1] == "json_object" and calls.count("json_schema") == 1
+
+
+def test_openai_separate_embed_url_and_no_think(cfg, monkeypatch):
+    cfg(llm_api="openai", llm_url="http://box:8001/v1", llm_embed_url="http://box:8002/v1/", llm_no_think="true",
+        llm_model_text="qwen", llm_model_embed="emb", llm_embed_dim=8)
+    s = config.llm_settings()
+    assert s["embed_url"] == "http://box:8002/v1" and s["no_think"] is True
+
+    def answer(url, body):
+        if url.endswith("/embeddings"):
+            return {"data": [{"index": 0, "embedding": [1.0] * 16}]}
+        return {"choices": [{"finish_reason": "stop", "message": {"content": '{"a": 1}'}}]}
+    sent = fake_server(monkeypatch, answer)
+    entities.OllamaChat().complete("s", "u")
+    assert sent[-1]["url"] == "http://box:8001/v1/chat/completions"
+    assert sent[-1]["body"]["chat_template_kwargs"] == {"enable_thinking": False}
+    embed.OllamaEmbedder().raw_embed(["x"])
+    assert sent[-1]["url"] == "http://box:8002/v1/embeddings"
+    cfg(llm_api="openai", llm_url="http://box:8001")                   # defaults: one endpoint, thinking untouched
+    s = config.llm_settings()
+    assert s["embed_url"] == "http://box:8001" and s["no_think"] is False
+    entities.OllamaChat().complete("s", "u")
+    assert "chat_template_kwargs" not in sent[-1]["body"]
 
 
 def test_openai_missing_key_and_length(cfg, monkeypatch):

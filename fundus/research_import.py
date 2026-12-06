@@ -464,7 +464,7 @@ def find_scripts(series_dir: Path, code: str) -> list[dict]:
         return []
     out = []
     for p in sorted(sk.rglob(f"{code}_*.py")) + sorted(sk.rglob(f"{code}.py")):
-        out.append({"path": str(p), "sha256": R._file_sha(p)})
+        out.append({"path": str(p.resolve()), "sha256": R._file_sha(p)})   # real path, not a symlinked import root
     return out
 
 
@@ -749,8 +749,12 @@ def _import_hypothesis(store, rep, root, code, plan, dirs, erg, series_ids, seri
         rep.add("hypotheses_created")
     else:
         p0 = R._prereg(store, h["id"])
-        upd = {"title": title, "theory_refs": R._j(theory or None), "aliases": R._j(aliases or None), "meta": R._j(meta or None),
-               "imported_partial": int(partial)}
+        # never undo later edits: theory cards are merged (a session may have added one, e.g. T11 on H6.65), a title is
+        # only filled when empty
+        cur_refs = json.loads(h["theory_refs"] or "[]") if h["theory_refs"] else []
+        merged = cur_refs + [t for t in (theory or []) if t not in cur_refs]
+        upd = {"title": h["title"] or title, "theory_refs": R._j(merged or None), "aliases": R._j(aliases or None),
+               "meta": R._j(meta or None), "imported_partial": int(partial)}
         if not (p0 and p0["frozen_at"]):
             upd.update({"statement": statement, "direction": direction})
         if any((h[k] if h[k] is not None else None) != v for k, v in upd.items()):
@@ -844,6 +848,12 @@ def _add_result(store, rep, h, kw, src, inputs, folder, root, scripts, outputs) 
                         (h["id"], src, kw["at"])).fetchone():
         rep.add("results_unchanged")
         return False
+    # results recorded through MCP are authoritative: a verdict.json that is not newer than such a result is not imported
+    # (Falk, 5 Nov 2026 – the files of series 9/12 carried other numbers than the MCP results)
+    if store.db.execute("SELECT 1 FROM hypothesis_result WHERE hypothesis_id = ? AND duplicate_of IS NULL "
+                        "AND source NOT LIKE 'imported:%' AND at >= ?", (h["id"], kw["at"])).fetchone():
+        rep.add("results_skipped_mcp_newer")
+        return False
     key = R.result_key(h["id"], kw["verdict"], kw.get("effect"), kw.get("estimate"), kw.get("ci_low"), kw.get("ci_high"),
                        kw.get("n"), kw.get("n_text"), kw.get("sample_run"))
     if any(R._row_key(r) == key for r in store.db.execute(
@@ -856,7 +866,7 @@ def _add_result(store, rep, h, kw, src, inputs, folder, root, scripts, outputs) 
     if folder is not None:
         for f in sorted(folder.iterdir()):
             if f.is_file() and f.name not in RESULT_SKIP_FILES:
-                evidence.append({"kind": "file", "ref": str(f), "note": f.name})
+                evidence.append({"kind": "file", "ref": str(f.resolve()), "note": f.name})
     R.add_result(store, h["id"], kw.pop("verdict"), method_doc=method_doc, inputs=inputs, scripts=scripts or None,
                  outputs=outputs or None, source=src, actor=ACTOR, evidence=evidence[:80], **kw)
     rep.add("results_created")
@@ -899,7 +909,7 @@ def _import_finding(store, rep, root, slug, rd, series_ids, series_dirs, exhibit
                          "WHERE value = ?)", (sid, alias)).fetchone()
     evidence = [{"kind": "dataset", "ref": r, **({"version": v} if v else {})} for r, v in R.parse_dataset_refs(text)
                 if store.db.execute("SELECT 1 FROM dataset WHERE id = ?", (int(r.split(":")[1]),)).fetchone()]
-    evidence += [{"kind": "file", "ref": str(p), "note": p.name} for p in sorted(rd.iterdir())
+    evidence += [{"kind": "file", "ref": str(p.resolve()), "note": p.name} for p in sorted(rd.iterdir())
                  if p.is_file() and p.name not in RESULT_SKIP_FILES][:60]
     evidence += [{"kind": "exhibit", "ref": f"exhibit:{e}"} for e in exhibits.get((num, ident), []) if e in known_ex]
     context = {"setting": "Datenanalyse (explorativ)", **({"sample": _clean(sample)[:600]} if sample else {})}

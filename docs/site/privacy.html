@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fundus – Privacy</title>
+<meta name="description" content="Privacy of Fundus and the coming iPhone app: no analytics or tracking, everything stays on your machine; the cloud and review services are optional and end-to-end encrypted.">
+<link rel="icon" href="img/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="site-header">
+  <div class="wrap">
+    <a class="brand" href="index.html" aria-label="Fundus – home">
+      <span class="brand-mark" aria-hidden="true">F</span>
+      <span class="brand-name">Fundus</span>
+    </a>
+    <button class="menu-btn" type="button" aria-expanded="false" aria-controls="site-nav" aria-label="Open menu">
+      <svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true" focusable="false"><path d="M3 5h14M3 10h14M3 15h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+    </button>
+    <nav class="site-nav" id="site-nav" aria-label="Main">
+      <a href="index.html">Home</a>
+      <a href="privacy.html" class="current" aria-current="page">Privacy</a>
+      <a href="support.html">Support</a>
+    </nav>
+  </div>
+</header>
+<main class="prose-wrap">
+  <div class="prose">
+    <div class="page-head">
+      <h1>Privacy</h1>
+      <p class="lede-sm">Fundus collects no data about you. Your archive stays on your own machine.</p>
+    </div>
+    <section>
+      <h2>Fundus on your computer</h2>
+      <p>Fundus has no analytics, no tracking and no telemetry. Evidence, slides, media and datasets are stored in a database and folders on the machine where you install it. Local language models run on your own hardware. Nothing is sent anywhere unless you use one of the optional services below.</p>
+    </section>
+    <section>
+      <h2>The iPhone and iPad app (coming)</h2>
+      <p>The app talks only to your own Fundus server, for example over your private network. It collects nothing, has no account, no analytics, no advertising and no third-party SDKs. What it loads from your server stays on your device.</p>
+    </section>
+    <section>
+      <h2>Fundus Cloud (optional)</h2>
+      <p>To exchange slides or work on a project together, you create an account with an e-mail address and a password at Google Firebase (Authentication, Firestore, Storage). Everything you share is encrypted on your device before upload. Firebase stores your e-mail address, your public keys and ciphertext – never titles, slide content or file names in readable form. Deleting your account removes this data.</p>
+    </section>
+    <section>
+      <h2>Fundus Review (optional)</h2>
+      <p>When you ask people to review slides, they open a personal link. The slides they review and their comments are stored in Firebase until the review is closed.</p>
+    </section>
+    <section>
+      <h2>Gemini reviews (optional)</h2>
+      <p>If you switch on automatic reviews, the slides you send for review go to Google Vertex AI in your own Google Cloud project, under your contract with Google.</p>
+    </section>
+    <section>
+      <h2>Questions</h2>
+      <p>Open an issue on <a href="https://github.com/falkue/fundus-app/issues">GitHub</a> or write to <a href="mailto:support@rowcoach.uk">support@rowcoach.uk</a>.</p>
+    </section>
+    <p class="updated">Last updated: 5 December 2026</p>
+  </div>
+</main>
+<footer class="site-footer">
+  <div class="wrap">
+    <span class="credit">© 2026 Fundus contributors · MIT licence</span>
+    <nav aria-label="Footer">
+      <a href="privacy.html">Privacy</a>
+      <a href="support.html">Support</a>
+      <a href="imprint.html">Imprint</a>
+      <a href="https://github.com/falkue/fundus-app">Source</a>
+    </nav>
+  </div>
+</footer>
+<script src="menu.js" defer></script>
+</body>
+</html>

@@ -785,7 +785,11 @@ def search(store: Store, text: str | None = None, kind=None, industry=None, topi
     if entity:
         out["entity"] = entity
     if fallback:
+        from fundus import health
         out["fallback"] = fallback
+        out["fallback_note"] = health.describe_fallback(fallback)      # plain words for sessions and the portal (0.3)
+        if health.classify(fallback) not in ("no_embeddings", "switched_off"):
+            health.forget()        # the next health call probes the endpoint again
     if len(ranked) > limit:
         out["more"] = True
     if text and match_mode == "any" and match == "auto" and effective == "lexical":

@@ -41,7 +41,7 @@
   --serif: "Instrument Serif", "Iowan Old Style", "Palatino Linotype", Georgia, serif;
   --sans: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", Arial, sans-serif;
   --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
-  --r-btn: 7px; --r-input: 7px; --r-card: 11px; --r-panel: 12px; --r-pill: 999px;
+  --r-btn: 4px; --r-input: 4px; --r-card: 6px; --r-panel: 8px; --r-pill: 999px;
   --ink-meta: #6F6B63;
 }
 
@@ -84,10 +84,10 @@
   --font-mono: var(--mono);
   --font-size-xs: 10.5px;
   --font-size-sm: 12px;
-  --font-size-md: 13.5px;
+  --font-size-md: 13px;
   --font-size-lg: 15px;
-  --font-size-xl: 30px;
-  --font-size-2xl: 20px;
+  --font-size-xl: 20px;
+  --font-size-2xl: 24px;
   --font-weight-regular: 400;
   --font-weight-medium: 500;
   --font-weight-bold: 650;
@@ -206,4 +206,37 @@
 
   /* Drawer */
   --drawer-width: 400px;
+}
+
+/* ---------- Teil 4: Arbeits-Tokens 0.3 (UX-Review 2.12.2026) ----------
+ * Dichte (kompakt Standard, bequem per <html data-density="comfortable">), Statusfarben der Prüfstufen mit
+ * mindestens 3:1 Kontrast in Hell und Dunkel, Link-, Eingabe- und Auswahlfarben. Statussymbole (index.html) und
+ * Ansichten lesen nur diese Tokens. */
+:root {
+  --row-h: 32px; --ctl-h: 28px; --cell-px: 8px; --pad-page: 20px; --pad-card: 12px; --head-h: 56px; --tool-h: 40px;
+  --st-confirmed: #157A42; --st-ok: #2E8B57; --st-open: #B86E00; --st-decide: #C0392B; --st-un: #8A857C; --st-na: #A8A39A;
+  --st-review: #2F66C9; --st-lock: #5D5A54; --st-lock-bg: #F1EEE8; --st-lock-line: #C9C3B8;
+  --link: #2F66C9; --line-input: #C9C3B8; --sel-bg: #E8EFFB; --bg-subtle: #F1EEE8;
+  --shadow-pop: 0 8px 28px rgba(30, 25, 15, .18), 0 0 0 1px rgba(45, 38, 28, .08);
+}
+:root[data-density="comfortable"] { --row-h: 40px; --ctl-h: 32px; --cell-px: 12px; --pad-page: 28px; --pad-card: 16px; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --st-confirmed: #4CC27A; --st-ok: #5DB67E; --st-open: #EFA062; --st-decide: #EE7587; --st-un: #9D998F; --st-na: #6E6A63;
+    --st-review: #86AEF2; --st-lock: #B4AFA6; --st-lock-bg: #2A2926; --st-lock-line: #4A4740;
+    --link: #86AEF2; --line-input: #4A4740; --sel-bg: #1F2B40; --bg-subtle: #232220;
+    --shadow-pop: 0 8px 28px rgba(0, 0, 0, .55), 0 0 0 1px rgba(255, 248, 235, .1);
+  }
+}
+:root[data-theme="dark"] {
+  --st-confirmed: #4CC27A; --st-ok: #5DB67E; --st-open: #EFA062; --st-decide: #EE7587; --st-un: #9D998F; --st-na: #6E6A63;
+  --st-review: #86AEF2; --st-lock: #B4AFA6; --st-lock-bg: #2A2926; --st-lock-line: #4A4740;
+  --link: #86AEF2; --line-input: #4A4740; --sel-bg: #1F2B40; --bg-subtle: #232220;
+  --shadow-pop: 0 8px 28px rgba(0, 0, 0, .55), 0 0 0 1px rgba(255, 248, 235, .1);
+}
+:root {
+  --color-link: var(--link);
+  --color-border-strong: var(--line-input);
+  --shadow-card: none;
+  --sidebar-width: 240px;
 }

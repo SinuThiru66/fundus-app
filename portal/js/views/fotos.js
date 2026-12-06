@@ -8,10 +8,18 @@
  * Modells gestrichelt mit ✓/✕, eigene durchgezogen –, Rechte (Einwilligung, Verwendung, Gesichter), Gruppen, Verwendung
  * in Folien, ähnliche Fotos. Prüfliste: neu beschriebene Fotos nacheinander, Enter = bestätigen und weiter.
  * Hochladen: Dateien, Ordner-Inhalte, Foliensätze/PDFs (deren Bilder) → POST /api/photos/upload.
- * Daten: GET /api/photos, /api/photos/meta, /api/photos/<id>; POST /api/photos/<id>, /api/photos/bulk, /api/photo-groups.
+ * Ordner (0.3): Baum in der Filterspalte (Unterordner, Anzahl mit Unterordnern, Menü ⋯: Unterordner, Umbenennen,
+ * Verschieben, Verschicken, Löschen), Kacheln per Ziehen oder „In Ordner …“ einordnen, Pfad über dem Raster, Deep Link
+ * #mediathek?f=<id>. Geteilte Ordner tragen ein Abzeichen; über Fundus Cloud erhaltene Ordner sind beschreibbare eigene
+ * Kopien (0.3.5): Abzeichen „von <Absender>“, eigene Inhalte bleiben beim Empfänger; Team-Ordner tragen „Team“.
+ * Daten: GET /api/photos, /api/photos/meta, /api/photos/<id>; POST /api/photos/<id>, /api/photos/bulk, /api/photo-groups,
+ * /api/media-shares.
  */
 import { el, clear, pageHead, emptyNote, dl, segmented, badge, mark, icon, fullscreenToggle, dialogKeys, confirmDialog } from '../lib/dom.js';
 import * as fmt from '../lib/fmt.js';
+import { openMenu } from '../lib/menu.js';
+import { openFolderShareDialog } from './cloud-ui.js';
+import { teamApi } from './team-ui.js';
 
 const arr = (v) => (Array.isArray(v) ? v : []);
 const kids = (...a) => a.filter((x) => x !== null && x !== undefined && x !== false);
@@ -26,6 +34,9 @@ const dur = (s) => { const t = Math.round(s || 0); return t >= 3600 ? `${Math.fl
 const noun = (x) => (x?.media === 'video' ? 'Video' : 'Foto');
 const DIM_ORDER = ['setting', 'activity', 'role', 'artefact', 'phase', 'method', 'mood', 'industry', 'region', 'keyword'];
 const SIZE_KEY = 'fundus-photo-tile';
+const OPEN_KEY = 'fundus-media-open';
+const DRAG_TYPE = 'application/x-fundus-media';
+const PURPOSE_LABEL = { internal: 'intern', teaching: 'Lehre', external: 'Kundenfolien' };
 
 async function api(path, body) {
   const r = await fetch(`/api${path}`, body === undefined ? { cache: 'no-store' }
@@ -40,14 +51,14 @@ export function render(root, ctx) {
   let alive = true;
   const hp = hashParams();
   const st = {
-    q: hp.get('q') ?? '', group: hp.get('g') ?? '', status: hp.get('s') ?? '', purpose: 'all', people: '', orientation: '', media: hp.get('m') ?? '',
+    q: hp.get('q') ?? '', group: hp.get('f') ?? hp.get('g') ?? '', status: hp.get('s') ?? '', purpose: 'all', people: '', orientation: '', media: hp.get('m') ?? '',
     dims: {}, sort: 'taken', photos: [], total: 0, facets: {}, meta: null, sel: new Set(), last: null,
   };
   try { st.dims = JSON.parse(hp.get('d') || '{}'); } catch { st.dims = {}; }
   const setHash = () => {
     const p = new URLSearchParams();
     if (st.q) p.set('q', st.q);
-    if (st.group) p.set('g', st.group);
+    if (st.group) p.set(groupById(st.group)?.kind === 'survey' ? 'g' : 'f', st.group);
     if (st.status) p.set('s', st.status);
     if (st.media) p.set('m', st.media);
     if (Object.keys(st.dims).length) p.set('d', JSON.stringify(st.dims));
@@ -58,6 +69,10 @@ export function render(root, ctx) {
   const info = el('p.small.muted.ph-info');
   const worker = el('p.small.ph-worker');
   const grid = el('div.fg-grid.ph-grid', { role: 'list' });
+  const crumb = el('nav.mf-crumb', { 'aria-label': 'Ordnerpfad', hidden: true });
+  const groupById = (id) => arr(st.meta?.groups).find((g) => String(g.id) === String(id));
+  const openSet = (() => { try { return new Set(JSON.parse(localStorage.getItem(OPEN_KEY) || '[]').map(String)); } catch { return new Set(); } })();
+  const saveOpen = () => { try { localStorage.setItem(OPEN_KEY, JSON.stringify([...openSet])); } catch { /* privat */ } };
   const selbar = el('div.ph-selbar', { hidden: true });
   const filters = el('aside.ph-filters', { 'aria-label': 'Filter' });
   const reviewBtn = el('button.btn', { type: 'button' }, 'Prüfliste');
@@ -70,7 +85,7 @@ export function render(root, ctx) {
 
   root.append(pageHead({ title: 'Mediathek', accent: 'Mediathek', lede: 'Ausgewählte Fotos und Videos aus der Feldforschung für Folien, Grafiken und Präsentationen. Das lokale Modell auf der Spark beschreibt und verschlagwortet jedes Foto und Video; deine eigenen Schlagworte und Entscheidungen haben Vorrang.',
     tools: [reviewBtn, upBtn] }));
-  root.append(el('div.ph-layout', filters, el('div.ph-main', el('div.ph-top', info, el('span.fg-tools__grow'), el('label.small.muted.ph-size-l', 'Grösse ', size)), worker, selbar, grid)));
+  root.append(el('div.ph-layout', filters, el('div.ph-main', el('div.ph-top', info, el('span.fg-tools__grow'), el('label.small.muted.ph-size-l', 'Grösse ', size)), crumb, worker, selbar, grid)));
 
   reviewBtn.addEventListener('click', () => { st.status = 'annotated'; st.sort = 'imported'; load().then(() => { if (st.photos.length) openLightbox(0, true); else ctx.toast('Keine neu beschriebenen Fotos zu prüfen.'); }); });
   upBtn.addEventListener('click', () => uploadDialog());
@@ -111,10 +126,11 @@ export function render(root, ctx) {
       s.failed ? el('span', mark('crit'), ` ${fmt.int(s.failed)} fehlgeschlagen.`) : null));
     reviewBtn.textContent = s.annotated ? `Prüfliste (${fmt.int(s.annotated)})` : 'Prüfliste';
     drawFilters();
+    drawCrumb();
     drawSelbar();
     clear(grid);
     if (!st.photos.length) {
-      grid.append(emptyNote(s.n ? 'Nichts für diese Auswahl.' : 'Noch keine Fotos oder Videos. Mit „Hochladen …“ oder in einer Claude-Session (fundus_photo_import) hinzufügen.'));
+      grid.append(emptyNote(s.n ? 'Nichts für diese Auswahl.' : 'Noch keine Fotos oder Videos. Mit „Hochladen …“ oder in einer Claude-Session (fundus_photo, action=„import“) hinzufügen.'));
       return;
     }
     st.photos.forEach((x, i) => grid.append(tile(x, i)));
@@ -122,7 +138,15 @@ export function render(root, ctx) {
 
   function tile(x, i) {
     const sel = st.sel.has(x.id);
-    const t = el('button.fg-tile.ph-tile', { type: 'button', 'aria-label': x.title || x.caption || `${noun(x)} ${x.id}` });
+    const t = el('button.fg-tile.ph-tile', { type: 'button', draggable: 'true', 'aria-label': x.title || x.caption || `${noun(x)} ${x.id}` });
+    t.addEventListener('dragstart', (e) => {
+      const ids = st.sel.has(x.id) ? [...st.sel] : [x.id];
+      e.dataTransfer.setData(DRAG_TYPE, JSON.stringify(ids));
+      e.dataTransfer.setData('text/plain', ids.map((i) => `photo:${i}`).join(' '));
+      e.dataTransfer.effectAllowed = 'copyMove';
+      document.body.classList.add('mf-dragging');
+    });
+    t.addEventListener('dragend', () => document.body.classList.remove('mf-dragging'));
     const fig = el('span.fg-tile__img.ph-tile__img', el('img', { src: x.thumb_url, alt: '', loading: 'lazy', decoding: 'async' }));
     if (x.media === 'video') fig.append(el('span.ph-play', { title: `Video, ${dur(x.duration)}${x.audio === 'none' ? ', ohne Ton' : ''}` }, `▶ ${dur(x.duration)}`));
     if (x.status !== 'confirmed') fig.append(el('span.ph-dot', { class: `ph-dot ph-dot--${x.status}`, title: STATUS[x.status] }));
@@ -150,14 +174,13 @@ export function render(root, ctx) {
     let tmr;
     q.addEventListener('input', () => { clearTimeout(tmr); tmr = setTimeout(() => { st.q = q.value.trim(); load(); }, 350); });
     const groups = arr(m.groups);
-    const gsel = el('select.input', { 'aria-label': 'Erhebung oder Album' },
-      el('option', { value: '' }, 'Alle Erhebungen und Alben'),
-      ['survey', 'album'].map((k) => {
-        const gs = groups.filter((g) => g.kind === k);
-        return gs.length ? el('optgroup', { label: k === 'survey' ? 'Erhebungen' : 'Alben' }, gs.map((g) => el('option', { value: String(g.id) }, `${g.title} (${g.n})`))) : null;
-      }));
-    gsel.value = st.group;
+    const surveys = groups.filter((g) => g.kind === 'survey');
+    const gsel = el('select.input', { 'aria-label': 'Erhebung' },
+      el('option', { value: '' }, 'Alle Erhebungen'),
+      surveys.map((g) => el('option', { value: String(g.id) }, `${g.title} (${g.n})`)));
+    gsel.value = groupById(st.group)?.kind === 'survey' ? st.group : '';
     gsel.addEventListener('change', () => { st.group = gsel.value; load(); });
+    const tree = folderTree(groups);
     const stat = segmented([{ value: '', label: 'Alle' }, { value: 'unconfirmed', label: 'Ungeprüft' }, { value: 'confirmed', label: 'Geprüft' }],
       st.status === 'annotated' ? 'unconfirmed' : st.status, (v) => { st.status = v; st.sort = 'taken'; load(); }, 'Prüfstand');
     const purpose = el('select.input', { 'aria-label': 'Freigabe' },
@@ -191,9 +214,281 @@ export function render(root, ctx) {
     });
     const reset = active.length ? el('button.btn.btn--small', { type: 'button' }, `Schlagwort-Filter löschen (${active.length})`) : null;
     reset?.addEventListener('click', () => { st.dims = {}; load(); });
-    filters.replaceChildren(q, gsel, el('span.label', 'Medium'), media.el, el('span.label', 'Prüfstand'), stat.el, el('span.label', 'Freigabe'), purpose,
+    filters.replaceChildren(q, tree, el('span.label', 'Erhebung'), gsel, el('span.label', 'Medium'), media.el, el('span.label', 'Prüfstand'), stat.el, el('span.label', 'Freigabe'), purpose,
       el('span.label', 'Personen'), people.el, el('span.label', 'Format'), ori.el, ...kids(reset), ...facetBlocks);
     if (document.activeElement?.classList?.contains('ph-q')) q.focus();
+  }
+
+  // ---------------------------------------------------------------- Ordner
+  function folderTree(groups) {
+    const folders = groups.filter((g) => g.kind === 'album');
+    const kidsOf = new Map();
+    for (const g of folders) {
+      const k = folders.some((p) => p.id === g.parent_id) ? g.parent_id : null;
+      if (!kidsOf.has(k)) kidsOf.set(k, []);
+      kidsOf.get(k).push(g);
+    }
+    for (const a of kidsOf.values()) a.sort((x, y) => x.title.localeCompare(y.title, 'de'));
+    // the selected folder's ancestors stay open
+    let cur = groupById(st.group);
+    while (cur?.parent_id) { openSet.add(String(cur.parent_id)); cur = groupById(cur.parent_id); }
+    const box = el('div.mf-tree', { role: 'tree', 'aria-label': 'Ordner' });
+    const add = el('button.btn.btn--ghost.btn--small.mf-add', { type: 'button', title: 'Neuer Ordner', 'aria-label': 'Neuer Ordner' }, '+ Ordner');
+    add.addEventListener('click', () => createFolder(null));
+    const allRow = el('button.mf-row.mf-row--all', { type: 'button', role: 'treeitem', 'aria-selected': String(!st.group) },
+      el('span.mf-caret'), el('span.mf-name', 'Alle Medien'), el('span.mf-n', fmt.int(st.meta?.stats?.n ?? 0)));
+    allRow.addEventListener('click', () => { st.group = ''; load(); });
+    box.append(el('div.mf-head', el('span.label', 'Ordner'), add), allRow);
+    const row = (g, depth) => {
+      const children = kidsOf.get(g.id) ?? [];
+      const open = openSet.has(String(g.id));
+      const on = String(g.id) === String(st.group);
+      const caret = el('button.mf-caret', { type: 'button', tabindex: '-1', 'aria-label': open ? 'zuklappen' : 'aufklappen', hidden: !children.length }, open ? '▾' : '▸');
+      caret.addEventListener('click', (e) => { e.stopPropagation(); if (open) openSet.delete(String(g.id)); else openSet.add(String(g.id)); saveOpen(); drawFilters(); });
+      const more = el('button.mf-more', { type: 'button', title: 'Ordner-Aktionen', 'aria-label': `Aktionen für ${g.title}` }, '⋯');
+      more.addEventListener('click', (e) => { e.stopPropagation(); openFolderActions(more, g); });
+      const shared = arr(g.shared);
+      const r = el('div.mf-row', { role: 'treeitem', tabindex: '0', 'aria-selected': String(on), 'aria-expanded': children.length ? String(open) : null,
+        class: `mf-row${on ? ' is-on' : ''}`, style: `--mf-depth:${depth}`, title: g.received_from ? `von ${g.received_from} über Fundus Cloud` : g.title },
+      caret, el('span.mf-ic', { 'aria-hidden': 'true' }, '▢'), el('span.mf-name', g.title),
+      g.team ? el('span.mf-badge', { title: 'Im Team bearbeitet' }, 'Team') : null,
+      g.received_from ? el('span.mf-badge', { title: `Von ${g.received_from} über Fundus Cloud erhalten – eigene, beschreibbare Kopie` }, `von ${g.received_from}`) : null,
+      shared.length ? el('span.mf-badge', { title: `geteilt mit ${shared.flatMap((x) => x.recipients).join(', ')}${shared.some((x) => x.last_error) ? ' – letzter Versand fehlgeschlagen' : ''}`,
+        class: `mf-badge${shared.some((x) => x.last_error) ? ' mf-badge--err' : ''}` }, 'geteilt') : null,
+      el('span.mf-n', fmt.int(g.n_total ?? g.n)), more);
+      r.addEventListener('click', () => { st.group = String(g.id); load(); });
+      r.addEventListener('keydown', (e) => {
+        if (e.target !== r) return;
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); st.group = String(g.id); load(); }
+        if (e.key === 'ArrowRight' && children.length && !open) { openSet.add(String(g.id)); saveOpen(); drawFilters(); }
+        if (e.key === 'ArrowLeft' && open) { openSet.delete(String(g.id)); saveOpen(); drawFilters(); }
+      });
+      r.addEventListener('dragover', (e) => { if (e.dataTransfer.types.includes(DRAG_TYPE)) { e.preventDefault(); r.classList.add('is-drop'); } });
+      r.addEventListener('dragleave', () => r.classList.remove('is-drop'));
+      r.addEventListener('drop', (e) => {
+        r.classList.remove('is-drop');
+        let ids = [];
+        try { ids = JSON.parse(e.dataTransfer.getData(DRAG_TYPE) || '[]'); } catch { ids = []; }
+        if (!ids.length) return;
+        e.preventDefault();
+        const from = groupById(st.group);
+        const move = e.altKey && from && from.kind === 'album' && from.id !== g.id;
+        bulk(move ? { action: 'group_move', from: from.id, group: g.id } : { action: 'group_add', group: g.id }, ids,
+          `${ids.length} ${ids.length === 1 ? 'Eintrag' : 'Einträge'} ${move ? 'verschoben nach' : 'in'} „${g.title}“${move ? '' : ' gelegt'}.`);
+      });
+      box.append(r);
+      if (open) children.forEach((c) => row(c, depth + 1));
+    };
+    (kidsOf.get(null) ?? []).forEach((g) => row(g, 0));
+    if (!folders.length) box.append(el('p.small.muted.mf-empty', 'Noch keine Ordner. „+ Ordner“ legt einen an; Kacheln lassen sich auf einen Ordner ziehen.'));
+    return box;
+  }
+
+  function folderPath(id) {
+    const out = [];
+    let g = groupById(id);
+    const seen = new Set();
+    while (g && !seen.has(g.id)) { seen.add(g.id); out.unshift(g); g = groupById(g.parent_id); }
+    return out;
+  }
+
+  function drawCrumb() {
+    const g = groupById(st.group);
+    crumb.hidden = !g;
+    if (!g) { crumb.replaceChildren(); return; }
+    const home = el('button.mf-crumb__seg', { type: 'button' }, 'Mediathek');
+    home.addEventListener('click', () => { st.group = ''; load(); });
+    const segs = [home];
+    if (g.kind === 'survey') segs.push(el('span.mf-crumb__sep', '/'), el('span.mf-crumb__seg.is-on', `Erhebung: ${g.title}`));
+    else folderPath(g.id).forEach((x, i, all) => {
+      segs.push(el('span.mf-crumb__sep', '/'));
+      if (i === all.length - 1) segs.push(el('span.mf-crumb__seg.is-on', x.title));
+      else { const b = el('button.mf-crumb__seg', { type: 'button' }, x.title); b.addEventListener('click', () => { st.group = String(x.id); load(); }); segs.push(b); }
+    });
+    const tools = [];
+    if (g.kind === 'album') {
+      if (g.received_from) tools.push(el('span.badge', { title: `Von ${g.received_from} über Fundus Cloud erhalten – eigene, beschreibbare Kopie` }, `von ${g.received_from}`));
+      if (g.team) tools.push(el('span.badge', { title: 'Im Team bearbeitet' }, 'Team'));
+      if (g.n_removed) tools.push(el('span.small.muted', `${fmt.int(g.n_removed)} vom Absender entfernt`));
+      const via = folderPath(g.id).slice(0, -1).reverse().find((x) => arr(x.shared).length);
+      if (via && !arr(g.shared).length) tools.push(el('span.badge', { title: 'Der Ordner gehört zu einem geteilten Ordner; neue Bilder hier gehen mit.' }, `geteilt über „${via.title}“`));
+      for (const sh of arr(g.shared)) tools.push(el('span', { class: `badge ${sh.last_error ? 'badge--danger' : 'badge--ok'}`, title: sh.last_error ?? (sh.last_sent_at ? `zuletzt gesendet ${sh.last_sent_at} UTC` : 'noch nicht gesendet') },
+        `geteilt (${PURPOSE_LABEL[sh.purpose] ?? sh.purpose}): ${sh.recipients.join(', ')}`));
+      const sub = el('button.btn.btn--small', { type: 'button' }, '+ Unterordner');
+      sub.addEventListener('click', () => createFolder(g));
+      tools.push(sub);
+      if (!g.received_from) {
+        const share = el('button.btn.btn--small', { type: 'button' }, arr(g.shared).length ? 'Freigabe …' : 'Ordner verschicken …');
+        share.addEventListener('click', () => shareFolder(g));
+        tools.push(share);
+      }
+      const more = el('button.btn.btn--small', { type: 'button', 'aria-label': 'Ordner-Aktionen' }, '⋯');
+      more.addEventListener('click', () => openFolderActions(more, g));
+      tools.push(more);
+    }
+    crumb.replaceChildren(el('span.mf-crumb__path', ...segs), el('span.fg-tools__grow'), ...tools);
+  }
+
+  function folderActions(g, teams) {
+    const shared = arr(g.shared).length;
+    const menu = [
+      ['Öffnen', () => { st.group = String(g.id); load(); }],
+      ['Neuer Unterordner …', () => createFolder(g)],
+      ['Umbenennen …', () => renameFolder(g)],
+      ['Verschieben nach …', () => moveFolder(g)],
+      ['—'],
+    ];
+    if (!g.received_from) {
+      menu.push([shared ? 'Verschicken über Fundus Cloud …' : 'Ordner verschicken …', () => shareFolder(g)]);
+      if (teams.length) menu.push(['—']);
+    }
+    if (teams.length) menu.push(['Im Team bearbeiten …', () => teamEditDialog(g, teams)]);
+    menu.push(['—']);
+    if (g.received_from) menu.push(['Abbestellen (Ordner entfernen) …', () => deleteFolder(g), true]);
+    else menu.push(['Löschen …', () => deleteFolder(g), true]);
+    return menu;
+  }
+
+  async function openFolderActions(more, g) {
+    let teams = [];
+    try {
+      const st = await teamApi('status');
+      teams = arr(st?.teams).filter((t) => t && t.project);
+    } catch { /* ohne Team-Liste wird die Team-Kachel nicht angeboten */ }
+    openMenu(more, folderActions(g, teams));
+  }
+
+  /** Kleiner Dialog „Im Team bearbeiten …“: Projekt des Teams wählen → POST /api/team/media_share {folder, project}. */
+  async function teamEditDialog(g, teams) {
+    teams = teams ?? [];
+    if (!teams.length) {
+      try { const st = await teamApi('status'); teams = arr(st?.teams).filter((t) => t && t.project); } catch { teams = []; }
+      if (!teams.length) { ctx.toast('Kein gemeinsames Projekt – erst ein Projekt gemeinsam bearbeiten.'); return; }
+    }
+    const dlg = el('dialog.dialog.mf-team', { 'aria-label': 'Im Team bearbeiten' });
+    const err = el('p.small.rv-err', { role: 'alert' });
+    let project = teams[0].project;
+    const list = el('div.rv-radios', { role: 'radiogroup', 'aria-label': 'Gemeinsames Projekt' }, teams.map((t, i) => {
+      const id = `mf-team-${i}`;
+      const r = el('input', { type: 'radio', name: 'mf-team-project', id, checked: i === 0 });
+      r.addEventListener('change', () => { project = t.project; });
+      return el('label.rv-radio', { for: id }, r, el('span', t.project), el('span.small.muted', ` · ${arr(t.members).length} Mitglieder`));
+    }));
+    const cancel = el('button.btn', { type: 'button' }, 'Abbrechen');
+    const go = el('button.btn.btn--primary', { type: 'button' }, 'Im Team bearbeiten');
+    const finish = () => { dlg.close(); dlg.remove(); };
+    cancel.addEventListener('click', finish);
+    dlg.addEventListener('cancel', (e) => { e.preventDefault(); finish(); });
+    go.addEventListener('click', async () => {
+      err.textContent = '';
+      go.disabled = true;
+      try {
+        await teamApi('media_share', { folder: g.id, project });
+        ctx.toast(`„${g.title}“ ins Team „${project}“ gelegt.`);
+        finish();
+        await load();
+      } catch (e) { err.textContent = e.message; go.disabled = false; }
+    });
+    dlg.append(el('div.dialog__body',
+      el('h3', 'Im Team bearbeiten'),
+      el('p.small.muted', `„${g.title}“ gehört jetzt zu einem gemeinsamen Projekt – alle Mitglieder des Teams sehen und fügen Bilder hinzu. Keine Sperren, letzte Änderung gewinnt.`),
+      list, err,
+      el('div.row.dialog__actions', cancel, go)));
+    document.body.append(dlg);
+    if (typeof dlg.showModal === 'function') dlg.showModal(); else dlg.setAttribute('open', '');
+  }
+
+  async function groupApi(path, body, msg) {
+    try { const d = await api(path, body); if (msg) ctx.toast(msg); await load(); return d; } catch (e) { ctx.toast(`Nicht gespeichert: ${e.message}`, 5000); return null; }
+  }
+  async function createFolder(parent) {
+    const title = await askText(parent ? `Unterordner in „${parent.title}“` : 'Neuer Ordner', 'Name des Ordners', '');
+    if (!title) return;
+    const d = await groupApi('/photo-groups', { kind: 'album', title, parent_id: parent?.id ?? null }, `Ordner „${title}“ angelegt.`);
+    if (d && parent) { openSet.add(String(parent.id)); saveOpen(); drawFilters(); }
+  }
+  async function renameFolder(g) {
+    const title = await askText('Ordner umbenennen', 'Name des Ordners', g.title);
+    if (title && title !== g.title) groupApi(`/photo-groups/${g.id}`, { action: 'update', title }, 'Umbenannt.');
+  }
+  async function moveFolder(g) {
+    const banned = new Set();
+    const walk = (id) => { banned.add(id); arr(st.meta?.groups).filter((x) => x.parent_id === id).forEach((x) => walk(x.id)); };
+    walk(g.id);
+    const target = await pickFolder(`„${g.title}“ verschieben nach`, (x) => !banned.has(x.id), true);
+    if (target === undefined) return;
+    groupApi(`/photo-groups/${g.id}`, { action: 'update', parent_id: target }, 'Verschoben.');
+  }
+  async function deleteFolder(g) {
+    const subs = arr(st.meta?.groups).filter((x) => x.parent_id === g.id).length;
+    const ok = await confirmDialog({
+      title: g.received_from ? `„${g.title}“ abbestellen?` : `Ordner „${g.title}“ löschen?`,
+      text: g.received_from ? 'Der Ordner verschwindet; weitere Bilder dieser Freigabe werden nicht mehr eingeordnet. Die Bilder selbst bleiben in der Mediathek.'
+        : `Der Ordner${subs ? ' und seine Unterordner' : ''} wird gelöscht${arr(g.shared).length ? ', die Freigabe endet' : ''}. Die Bilder bleiben in der Mediathek.`,
+      confirmLabel: g.received_from ? 'Abbestellen' : 'Löschen',
+    });
+    if (!ok) return;
+    if (String(st.group) === String(g.id)) st.group = g.parent_id ? String(g.parent_id) : '';
+    groupApi(`/photo-groups/${g.id}`, { action: 'delete' }, g.received_from ? 'Abbestellt.' : 'Ordner gelöscht.');
+  }
+  async function shareFolder(g) {
+    const r = await openFolderShareDialog({ folder: g, path: folderPath(g.id).map((x) => x.title).join(' / '), ctx });
+    if (r) load();
+  }
+  async function bulk(body, ids, msg) {
+    try { await api('/photos/bulk', { ids, ...body }); ctx.toast(msg); await load(); } catch (e) { ctx.toast(`Nicht gespeichert: ${e.message}`, 5000); }
+  }
+
+  /** Kleiner Eingabedialog (statt prompt()). */
+  function askText(title, label, value) {
+    return new Promise((resolve) => {
+      const dlg = el('dialog.dialog.mf-ask');
+      const inp = el('input.input', { type: 'text', value: value ?? '', 'aria-label': label, placeholder: label });
+      const ok = el('button.btn.btn--primary', { type: 'button' }, 'OK');
+      const no = el('button.btn', { type: 'button' }, 'Abbrechen');
+      const done = (v) => { dlg.close(); dlg.remove(); resolve(v); };
+      ok.addEventListener('click', () => done(inp.value.trim() || null));
+      no.addEventListener('click', () => done(null));
+      inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); done(inp.value.trim() || null); } });
+      dlg.addEventListener('cancel', (e) => { e.preventDefault(); done(null); });
+      dlg.append(el('div.dialog__body', el('h3', title), el('label.ph-uprow', el('span.label', label), inp), el('div.row.dialog__actions', no, ok)));
+      document.body.append(dlg);
+      dlg.showModal();
+      inp.select();
+    });
+  }
+
+  /** Ordner wählen: Liste mit Einrückung; allowTop: „oberste Ebene“ (null). undefined = abgebrochen. */
+  function pickFolder(title, allow, allowTop) {
+    return new Promise((resolve) => {
+      const dlg = el('dialog.dialog.mf-pick');
+      const done = (v) => { dlg.close(); dlg.remove(); resolve(v); };
+      const list = el('div.mf-picklist', { role: 'listbox' });
+      if (allowTop) { const b = el('button.mf-pick', { type: 'button' }, '(oberste Ebene)'); b.addEventListener('click', () => done(null)); list.append(b); }
+      for (const [g, depth] of foldersFlat()) {
+        const b = el('button.mf-pick', { type: 'button', disabled: !allow(g), style: `--mf-depth:${depth}` }, g.title);
+        b.addEventListener('click', () => done(g.id));
+        list.append(b);
+      }
+      const no = el('button.btn', { type: 'button' }, 'Abbrechen');
+      no.addEventListener('click', () => done(undefined));
+      dlg.addEventListener('cancel', (e) => { e.preventDefault(); done(undefined); });
+      dlg.append(el('div.dialog__body', el('h3', title), list, el('div.row.dialog__actions', no)));
+      document.body.append(dlg);
+      dlg.showModal();
+    });
+  }
+
+  /** Alle Ordner in Baumreihenfolge: [[g, Tiefe], …]. */
+  function foldersFlat() {
+    const folders = arr(st.meta?.groups).filter((g) => g.kind === 'album');
+    const ids = new Set(folders.map((g) => g.id));
+    const out = [];
+    const walk = (pid, depth) => folders.filter((g) => (ids.has(g.parent_id) ? g.parent_id : null) === pid)
+      .sort((a, b) => a.title.localeCompare(b.title, 'de'))
+      .forEach((g) => { out.push([g, depth]); walk(g.id, depth + 1); });
+    walk(null, 0);
+    return out;
   }
 
   // ---------------------------------------------------------------- Mehrfachauswahl
@@ -208,16 +503,21 @@ export function render(root, ctx) {
     const addTag = tagInput(async (d, v) => run({ action: 'tag', tags: { add: [{ dim: d, value: v }] } }, `Schlagwort für ${n} Fotos gesetzt.`));
     const confirmB = el('button.btn', { type: 'button' }, 'Als geprüft markieren');
     confirmB.addEventListener('click', () => run({ action: 'confirm' }, `${n} Fotos geprüft.`));
-    const album = el('select.input', { 'aria-label': 'In Album oder Erhebung legen' }, el('option', { value: '' }, 'In Gruppe legen …'),
-      arr(st.meta?.groups).map((g) => el('option', { value: String(g.id) }, `${g.kind === 'survey' ? 'Erhebung' : 'Album'}: ${g.title}`)),
-      el('option', { value: 'new' }, '+ neues Album …'));
+    const cur = groupById(st.group);
+    const album = el('select.input', { 'aria-label': 'In Ordner legen' }, el('option', { value: '' }, 'In Ordner …'),
+      el('optgroup', { label: 'Ordner' }, foldersFlat().map(([g, depth]) => el('option', { value: String(g.id) }, `${'\u2003'.repeat(depth)}${g.title}`))),
+      el('option', { value: 'new' }, '+ neuer Ordner …'),
+      arr(st.meta?.groups).some((g) => g.kind === 'survey') ? el('optgroup', { label: 'Erhebung' }, arr(st.meta?.groups).filter((g) => g.kind === 'survey').map((g) => el('option', { value: String(g.id) }, g.title))) : null);
     album.addEventListener('change', async () => {
       if (album.value === 'new') {
-        const title = prompt('Name des neuen Albums');
-        if (title?.trim()) await run({ action: 'group_add', group: { kind: 'album', title: title.trim() } }, `Album „${title.trim()}“ angelegt.`);
-      } else if (album.value) await run({ action: 'group_add', group: Number(album.value) }, `${n} Fotos zugeordnet.`);
+        const title = await askText('Neuer Ordner', 'Name des Ordners', '');
+        if (title) await run({ action: 'group_add', group: { kind: 'album', title } }, `Ordner „${title}“ angelegt, ${n} Einträge darin.`);
+      } else if (album.value) await run({ action: 'group_add', group: Number(album.value) }, `${n} Einträge in „${groupById(album.value)?.title ?? 'Ordner'}“ gelegt.`);
       album.value = '';
     });
+    const hasSub = cur && arr(st.meta?.groups).some((g) => g.parent_id === cur.id);
+    const out = cur && cur.kind === 'album' && !hasSub ? el('button.btn', { type: 'button', title: 'Die Bilder bleiben in der Mediathek' }, 'Aus diesem Ordner nehmen') : null;
+    out?.addEventListener('click', () => run({ action: 'group_remove', group: cur.id }, `${n} aus „${cur.title}“ genommen.`));
     const rights = el('select.input', { 'aria-label': 'Rechte setzen' }, el('option', { value: '' }, 'Rechte setzen …'),
       el('optgroup', { label: 'Einwilligung' }, CONSENT.map((o) => el('option', { value: `consent:${o.value}` }, `Einwilligung: ${o.label}`))),
       el('optgroup', { label: 'Verwendung' }, USAGE.map((o) => el('option', { value: `usage:${o.value}` }, `Verwendung: ${o.label}`))));
@@ -237,7 +537,7 @@ export function render(root, ctx) {
     none.addEventListener('click', () => { st.sel.clear(); draw(); });
     const all = el('button.btn.btn--small', { type: 'button' }, 'alle gezeigten');
     all.addEventListener('click', () => { st.photos.forEach((x) => st.sel.add(x.id)); draw(); });
-    selbar.replaceChildren(el('strong', `${n} markiert`), all, none, addTag, confirmB, album, rights, again, hide);
+    selbar.replaceChildren(...kids(el('strong', `${n} markiert`), all, none, addTag, confirmB, album, out, rights, again, hide));
   }
 
   /** Feld „Schlagwort hinzufügen“: Dimension wählen, Wert tippen (Vorschläge aus dem Vokabular). */
@@ -380,10 +680,11 @@ export function render(root, ctx) {
           d.media === 'video' ? el('span.small.muted', 'Ton (Sprache erkennbarer Personen braucht die Einwilligung)') : null,
           d.media === 'video' ? rightsSeg(AUDIO, d.audio, 'audio', 'Ton') : null,
           d.media === 'video' && d.sound_cleared_for !== d.cleared_for ? el('p.small', mark('warn'), ` mit Ton nur ${CLEARED[d.sound_cleared_for]?.[1] ?? d.sound_cleared_for} – auf Folien ohne Ton verwenden`) : null),
-        el('div.ph-groups', el('span.label', 'Gruppen'), el('div.ph-chips', arr(d.groups).map((g) => {
-          const c = el('span.ph-tagchip.ph-tagchip--own', `${g.kind === 'survey' ? 'Erhebung' : 'Album'}: ${g.title}`);
-          const x = el('button.ph-tagchip__b', { type: 'button', title: 'aus der Gruppe nehmen', 'aria-label': `aus ${g.title} nehmen` }, '✕');
-          x.addEventListener('click', async () => { try { await api('/photos/bulk', { ids: [d.id], action: 'group_remove', group: g.id }); changed = true; show(); } catch (e) { ctx.toast(e.message, 5000); } });
+        d.received_from ? el('p.small', mark('warn'), ` Über Fundus Cloud von ${d.received_from} erhalten${d.received_at ? ` (${fmt.date(d.received_at.replace(' ', 'T'))})` : ''} – Rechte und Bildnachweis vom Absender, nur einschränkbar.`) : null,
+        el('div.ph-groups', el('span.label', 'Ordner und Erhebung'), el('div.ph-chips', arr(d.groups).filter((g) => !g.removed_by_sender).map((g) => {
+          const c = el('span.ph-tagchip.ph-tagchip--own', { title: g.received_from ? `Von ${g.received_from} über Fundus Cloud erhalten – eigene, beschreibbare Kopie` : '' }, `${g.kind === 'survey' ? 'Erhebung: ' : ''}${g.path || g.title}`);
+          const x = el('button.ph-tagchip__b', { type: 'button', title: 'aus dem Ordner nehmen', 'aria-label': `aus ${g.title} nehmen` }, '✕');
+          x.addEventListener('click', async () => { try { await api('/photos/bulk', { ids: [d.id], action: 'group_remove', group: g.id }); changed = true; st.meta = await api('/photos/meta'); show(); } catch (e) { ctx.toast(e.message, 5000); } });
           c.append(x);
           return c;
         }), groupPicker(d))),
@@ -404,12 +705,12 @@ export function render(root, ctx) {
 
     function groupPicker(d) {
       const have = new Set(arr(d.groups).map((g) => g.id));
-      const sel = el('select.input.ph-gsel', { 'aria-label': 'Zu Gruppe hinzufügen' }, el('option', { value: '' }, '+ Gruppe'),
-        arr(st.meta?.groups).filter((g) => !have.has(g.id)).map((g) => el('option', { value: String(g.id) }, `${g.kind === 'survey' ? 'Erhebung' : 'Album'}: ${g.title}`)),
-        el('option', { value: 'new' }, '+ neues Album …'));
+      const sel = el('select.input.ph-gsel', { 'aria-label': 'In Ordner legen' }, el('option', { value: '' }, '+ Ordner'),
+        foldersFlat().filter(([g]) => !have.has(g.id)).map(([g, depth]) => el('option', { value: String(g.id) }, `${'\u2003'.repeat(depth)}${g.title}`)),
+        el('option', { value: 'new' }, '+ neuer Ordner …'));
       sel.addEventListener('change', async () => {
         let group = sel.value === 'new' ? null : Number(sel.value);
-        if (sel.value === 'new') { const t = prompt('Name des neuen Albums'); if (!t?.trim()) { sel.value = ''; return; } group = { kind: 'album', title: t.trim() }; }
+        if (sel.value === 'new') { const t = await askText('Neuer Ordner', 'Name des Ordners', ''); if (!t) { sel.value = ''; return; } group = { kind: 'album', title: t }; }
         try { await api('/photos/bulk', { ids: [d.id], action: 'group_add', group }); changed = true; st.meta = await api('/photos/meta'); show(); } catch (e) { ctx.toast(e.message, 5000); }
       });
       return sel;

@@ -1,5 +1,5 @@
 """Ask the dataset catalogue a free-text question ("Haben wir Jobpostings zum Marketing?") – answered by the LOCAL model
-(gemma4 on the Spark, never a cloud model: datasets can be client data) from the descriptions only, never from the data.
+(the configured local language model, never a cloud model: datasets can be client data) from the descriptions only, never from the data.
 
 Two stages (tested 2 Nov 2026 against a one-stage prompt, which missed related datasets and mixed up units of observation):
 1. Recall: the whole visible catalogue as compact cards (sorted by id, in the system prompt, so Ollama reuses the cached
@@ -78,7 +78,7 @@ def _chat():
     if _llm is not None:
         return _llm
     from fundus.entities import OllamaChat
-    return OllamaChat(model=ds.LLM_MODEL, max_tokens=3000, timeout=900)
+    return OllamaChat(model=ds.llm_model(), max_tokens=3000, timeout=900)
 
 
 def _columns(store: Store, d) -> list[tuple[str, list]]:
@@ -137,14 +137,14 @@ def _norm(q: str) -> str:
 
 def _visible_rows(store: Store, include_internal: bool, project: str | None, visible_project: str | None) -> dict:
     where, args = ["removed_at IS NULL", "lifecycle != 'withdrawn'"], []     # withdrawn datasets are never suggested
-    if project:
-        where.append("project = ?")
-        args.append(ds._slug(project))
+    if project:              # topic bucket or assigned to that portal project (fundus.project_data)
+        where.append("(project = ? OR id IN (SELECT dataset_id FROM project_dataset WHERE project = ?))")
+        args += [ds._slug(project)] * 2
     return {d["id"]: d for d in store.db.execute(f"SELECT * FROM dataset WHERE {' AND '.join(where)} ORDER BY id", args)
-            if ds._visible(d, include_internal, visible_project or project)}
+            if ds._visible(d, include_internal, visible_project or project, store)}
 
 
-def ask(store: Store, question: str, include_internal: bool = False, project: str | None = None,
+def _ask(store: Store, question: str, include_internal: bool = False, project: str | None = None,
         visible_project: str | None = None, llm=None, actor: str | None = None) -> dict:
     """Answer a free-text question about which datasets exist (see module doc). Returns {question, answer, summary, hits,
     related, candidates, model, seconds, cached}. Takes 20 s – 2 min on the Spark (local model)."""
@@ -235,3 +235,13 @@ def _validate(store: Store, a: dict, rows: dict, cand: list[int]) -> dict:
     # the answer follows the hits that survived validation, not the model's own label
     answer = "ja" if any(h["fit"] == "direkt" for h in hits) else "teilweise" if hits else "nein"
     return {"answer": answer, "summary": _cut(a.get("summary"), 600) or None, "hits": hits, "related": related}
+
+
+def ask(*a, **kw):
+    """See _ask. Runs with the interactive model priority (llm_priority_interactive): someone waits for the answer."""
+    from fundus import llm
+    with llm.interactive():
+        return _ask(*a, **kw)
+
+
+ask.__doc__ = _ask.__doc__

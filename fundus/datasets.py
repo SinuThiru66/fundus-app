@@ -6,7 +6,7 @@ data/datasets/<sha[:2]>/<sha>.<ext>; every table (a CSV, each Excel sheet, a JSO
 (<sha>.parquet) that DuckDB reads for the profile, the preview and SQL queries – fast also for files of many GB.
 
 Profile per table: rows, and per column type, nulls, distinct values (approx.), min/max, mean, quartiles and examples
-(DuckDB SUMMARIZE). Description: the local model (gemma4, never a cloud model – datasets can be client data) writes a
+(DuckDB SUMMARIZE). Description: the local language model (llm_model_text, never a cloud model – datasets can be client data) writes a
 summary (de/en), keywords, the meaning of each column, period and geography from the profile and a few rows; Falk's own
 title, description and source always win. A new upload into an existing dataset is a new version.
 
@@ -39,12 +39,18 @@ MAX_BYTES = 50 * 1024 ** 3
 PREVIEW_MAX = 500
 QUERY_MAX_ROWS = 2000
 QUERY_TIMEOUT = 60
+# zstd level of the Parquet copies (9 Nov 2026): 9 is ~11 % smaller than DuckDB's default 3 at ~3x the write time of the
+# COPY step (5 M rows: 0.4 s → 1.8 s; reading CSV dominates an import); 12+ gains < 1 % more and doubles the time again
+PARQUET_ZSTD_LEVEL = int(os.environ.get("FUNDUS_PARQUET_ZSTD_LEVEL", "9"))
 MEMORY = os.environ.get("FUNDUS_DUCKDB_MEMORY", "12GB")   # DuckDB spills to disk above this (Gemma and sessions need RAM)
 SAMPLE_FROM = 2_000_000          # from this many rows, examples and frequent values come from a 1-million-row sample
 SAMPLE_ROWS = 1_000_000
 PORTAL_UPLOAD_MAX = 2 * 1024 ** 3   # larger files: fundus_dataset_add / `fundus datasets add` (no detour through a browser)
 PUBLIC_URL = _config.public_url()   # $FUNDUS_PUBLIC_URL, config file, the running server, else http://127.0.0.1:8010
-LLM_MODEL = os.environ.get("FUNDUS_DATASET_MODEL") or _config.llm_settings()["model_text"]   # llm_model_text (fundus.config)
+def llm_model() -> str:
+    """The text model, read at call time (llm_model_text in fundus.config; FUNDUS_DATASET_MODEL overrides) – a module
+    constant would keep the model of the server's start after the config changes (11.11.2026: vLLM switch, 404s)."""
+    return os.environ.get("FUNDUS_DATASET_MODEL") or _config.llm_settings()["model_text"]
 DESCRIBE_TIMEOUT = int(os.environ.get("FUNDUS_DATASET_TIMEOUT", "1800"))   # seconds for one description by the local model
 RETRY_TIMEOUTS = 3                 # a description that timed out is tried again (busy model), up to this many attempts
 RETRY_AFTER_H = 2                  # … at the earliest this many hours after the last attempt
@@ -52,9 +58,11 @@ EDITABLE = {"title", "description", "source_title", "publisher", "url", "license
             "visibility", "keywords", "tags", "note", "frequency", "next_expected", "update_hint", "last_checked",
             "kind", "crosswalk", "code_systems", "table_scope", "inputs", "confirm_public",
             # catalog & archive (3 Nov 2026): lifecycle and provenance
-            "lifecycle", "superseded_by", "lifecycle_note", "retrieved_at", "script",
+            "lifecycle", "superseded_by", "lifecycle_note", "retrieved_at", "script", "sketch",
             # texts with versions (3 Nov 2026, fundus.dataset_texts): setting act_type makes a dataset a text
-            "identifier", "jurisdiction", "act_type", "issuer"}
+            "identifier", "jurisdiction", "act_type", "issuer",
+            # storage-saving datasets (9 Nov 2026, fundus.dataset_storage): origin (empty = inferred) and the recipe
+            "origin", "recipe"}
 KINDS = ("data", "crosswalk")
 TABLE_SCOPES = ("version", "merged")
 # crosswalk metadata (dataset.crosswalk JSON); a table may carry several system pairs in from_system/to_system columns
@@ -186,6 +194,44 @@ def _xlsx_sheets(p: Path, work: Path) -> list[tuple[str, Path]]:
     return out
 
 
+def _utf8_copy(src: Path, work: Path, gz: bool = False) -> Path | None:
+    """None if the text file is valid UTF-8; otherwise a UTF-8 copy in work/, decoded line by line (UTF-8, else
+    Windows-1252, else Latin-1). DuckDB reads only UTF-8 here and with ignore_errors silently drops every line with
+    other bytes (WIPO and US federal AI inventory files, Nov 2026: up to 60 % of the rows); mixed files are common, so
+    a whole-file encoding (DuckDB encoding='latin-1') is refused."""
+    import codecs, gzip
+    opener = gzip.open if gz else open
+    dec = codecs.getincrementaldecoder("utf-8")()
+    try:
+        with opener(src, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                dec.decode(chunk)
+            dec.decode(b"", final=True)
+        return None
+    except UnicodeDecodeError:
+        pass
+    dst = work / (src.name[:-3] if gz and src.name.lower().endswith(".gz") else src.name)
+    dst = dst.with_name("utf8-" + dst.name)
+    with opener(src, "rb") as f, open(dst, "w", encoding="utf-8", newline="") as out:
+        for line in f:
+            for enc in ("utf-8", "cp1252", "latin-1"):
+                try:
+                    out.write(line.decode(enc))
+                    break
+                except UnicodeDecodeError:
+                    continue
+    return dst
+
+
+def _csv_variants(sql: str) -> list[str]:
+    """read_csv(...) sources to try in order until none drops a row. With sampled type sniffing and ignore_errors,
+    DuckDB silently drops rows whose values do not fit the sniffed type (BIS WS_EER, Nov 2026: TIME_PERIOD sniffed as
+    DATE from the daily rows, all 90,213 monthly rows '2026-09' dropped). Then: sniff over the whole file, and as the
+    last resort keep every column as text. The reference is an all-VARCHAR read, which drops only malformed lines."""
+    whole = sql.replace("sample_size=200000", "sample_size=-1")
+    return [sql] + ([whole] if whole != sql else []) + [sql[:-1] + ", all_varchar=true)"]
+
+
 def _to_parquet(store: Store, src: Path, ext: str, work: Path, stem: str) -> list[tuple[str, Path]]:
     """[(table name, parquet file in work/)] for one data file; stem = the original file name without extension."""
     con = _duck(store)
@@ -194,23 +240,47 @@ def _to_parquet(store: Store, src: Path, ext: str, work: Path, stem: str) -> lis
         if ext in ("xlsx", "xlsm"):
             sources = [(name, f"read_csv({_q(f)}, header=true, delim=',', quote='\"', escape='\"', sample_size=-1)")
                        for name, f in _xlsx_sheets(src, work)]   # our own CSV: no dialect sniffing (fails on multi-line cells)
-        elif ext in ("csv", "tsv", "txt", "dat"):
-            sources = [(stem, f"read_csv({_q(src)}, {_csv_options(src)})")]
-        elif ext == "gz":                    # x.csv.gz: stem is 'x.csv'
-            sources = [(re.sub(r"\.(csv|tsv|txt|dat)$", "", stem, flags=re.I), f"read_csv({_q(src)}, {_csv_options(src)}, compression='gzip')")]
+        elif ext in ("csv", "tsv", "txt", "dat", "gz"):
+            name = re.sub(r"\.(csv|tsv|txt|dat)$", "", stem, flags=re.I) if ext == "gz" else stem   # x.csv.gz: stem 'x.csv'
+            u8 = _utf8_copy(src, work, ext == "gz")
+            if u8:
+                sources = [(name, f"read_csv({_q(u8)}, {_csv_options(u8)})")]
+            else:
+                sources = [(name, f"read_csv({_q(src)}, {_csv_options(src)}" + (", compression='gzip')" if ext == "gz" else ")"))]
         elif ext in ("json", "jsonl", "ndjson"):
             sources = [(stem, f"read_json_auto({_q(src)}, maximum_object_size=268435456)")]
         elif ext == "parquet":
             sources = [(stem, f"read_parquet({_q(src)})")]
         else:
             return []
+        csvish = ext in ("csv", "tsv", "txt", "dat", "gz")
         for i, (name, sql) in enumerate(sources):
             dst = work / f"t{i:03d}.parquet"
-            con.execute(f"COPY (SELECT * FROM {sql}) TO {_q(dst)} (FORMAT parquet, COMPRESSION zstd)")
+            variants = _csv_variants(sql) if csvish else [sql]
+            # count(*) on read_csv does not parse the columns, so it sees every line: the reference row count
+            full = con.execute(f"SELECT count(*) FROM {variants[-1]}").fetchone()[0] if csvish else None
+            for v in variants:
+                con.execute(f"COPY (SELECT * FROM {v}) TO {_q(dst)} (FORMAT parquet, COMPRESSION zstd, "
+                            f"COMPRESSION_LEVEL {PARQUET_ZSTD_LEVEL})")
+                if full is None or con.execute(f"SELECT count(*) FROM read_parquet({_q(dst)})").fetchone()[0] >= full:
+                    break
             out.append((name, dst))
     finally:
         con.close()
     return out
+
+
+def _summarize(con, src: str):
+    """DuckDB SUMMARIZE. TIME WITH TIME ZONE columns are summarised as VARCHAR: DuckDB 2.0 aborts with an
+    InternalException ("FormatTwoDigits called with out-of-range value", invalidating the connection) while
+    formatting min/max of time-zone times with unusual offsets (SAP SALT CREATIONTIME). Statistics only; the stored
+    Parquet keeps the original type."""
+    cols = con.execute(f"DESCRIBE SELECT * FROM {src}").fetchall()
+    bad = [c[0] for c in cols if "WITH TIME ZONE" in str(c[1]).upper() and "TIMESTAMP" not in str(c[1]).upper()]
+    if not bad:
+        return con.execute(f"SUMMARIZE SELECT * FROM {src}")
+    rep = ", ".join('CAST("{0}" AS VARCHAR) AS "{0}"'.format(str(x).replace('"', '""')) for x in bad)
+    return con.execute(f"SUMMARIZE SELECT * REPLACE ({rep}) FROM {src}")
 
 
 def profile(parquet: Path, store: Store | None = None) -> dict:
@@ -224,12 +294,13 @@ def profile(parquet: Path, store: Store | None = None) -> dict:
         if sampled:
             con.execute(f"CREATE TEMP TABLE s AS SELECT * FROM {src} USING SAMPLE {SAMPLE_ROWS} ROWS")
         part = "s" if sampled else src
-        summ = con.execute(f"SUMMARIZE SELECT * FROM read_parquet({_q(parquet)})")
+        orig_types = {c[0]: c[1] for c in con.execute(f"DESCRIBE SELECT * FROM {src}").fetchall()}
+        summ = _summarize(con, src)
         names = [d[0] for d in summ.description]
         cols = []
         for r in summ.fetchall():
             c = dict(zip(names, r))
-            col = {"name": c["column_name"], "type": c["column_type"], "distinct": c["approx_unique"],
+            col = {"name": c["column_name"], "type": orig_types.get(c["column_name"], c["column_type"]), "distinct": c["approx_unique"],
                    "nulls_pct": float(c["null_percentage"]) if c["null_percentage"] is not None else None,
                    "min": c["min"], "max": c["max"]}
             for k in ("avg", "std", "q25", "q50", "q75"):
@@ -256,7 +327,8 @@ def _collect(paths) -> list[Path]:
     for p in paths if isinstance(paths, (list, tuple)) else [paths]:
         p = Path(p).expanduser()
         if p.is_dir():
-            out += sorted(f for f in p.rglob("*") if f.is_file() and not f.name.startswith("."))
+            out += sorted(f for f in p.rglob("*") if f.is_file()     # skip hidden files and folders (.cache, .git …)
+                          and not any(part.startswith(".") for part in f.relative_to(p).parts))
         elif p.is_file():
             out.append(p)
         else:
@@ -279,10 +351,11 @@ def add(store: Store, paths, title: str | None = None, description: str | None =
         keywords: list[str] | None = None, frequency: str | None = None, next_expected: str | None = None,
         update_hint: str | None = None, actor: str = "cli", progress=None, kind: str | None = None,
         crosswalk: dict | None = None, code_systems: dict | None = None, inputs: list | None = None,
-        table_scope: str | None = None, retrieved_at: str | None = None, script: str | None = None,
+        table_scope: str | None = None, retrieved_at: str | None = None, script: str | None = None, sketch: str | None = None,
         text: bool = False, identifier: str | None = None, jurisdiction: str | None = None, act_type: str | None = None,
         issuer: str | None = None, valid_from: str | None = None, valid_to: str | None = None,
-        version_label: str | None = None, published_at: str | None = None, source_url: str | None = None) -> dict:
+        version_label: str | None = None, published_at: str | None = None, source_url: str | None = None,
+        origin: str | None = None, drop_source: bool = False) -> dict:
     """Store files as a dataset (or as a new version of `dataset`). Tables become Parquet and get profiled; other files
     are kept as documents. text=True (or a new version of a text): a text with versions (fundus.dataset_texts) – every
     file is kept as delivered as a document (never a table); act_type (new text), identifier, jurisdiction, issuer on the
@@ -290,7 +363,13 @@ def add(store: Store, paths, title: str | None = None, description: str | None =
     earlier open versions the day before its valid_from (explicit valid_to values stay). Linked data: kind ('crosswalk' with crosswalk metadata), code_systems of columns, inputs (the
     datasets it was built from – lineage; internal inputs make it internal), table_scope ('merged': tables across versions).
     A new version of a derived dataset without `inputs` keeps the previous inputs at their current versions (it was rebuilt
-    from them). Returns {dataset, slug, version, tables, documents, skipped, warnings}."""
+    from them). origin: 'downloaded' | 'derived' | 'own' (empty: inferred, fundus.dataset_storage). drop_source (only with
+    origin 'downloaded'): delete the source files after their stored copies re-hash and the Parquet copies open.
+    Returns {dataset, slug, version, tables, documents, skipped, warnings}."""
+    from fundus import dataset_storage as dst
+    origin = dst.check_origin(origin)
+    if drop_source and origin != "downloaded" and not (dataset not in (None, "") and _row(store, dataset)["origin"] == "downloaded"):
+        raise ValueError("drop_source only for origin='downloaded' (re-obtainable raw data from a public source)")
     if kind and kind not in KINDS:
         raise ValueError(f"kind: {' | '.join(KINDS)}")
     if table_scope and table_scope not in TABLE_SCOPES:
@@ -380,9 +459,11 @@ def add(store: Store, paths, title: str | None = None, description: str | None =
             store.db.execute("INSERT INTO dataset_file(dataset_id, version, role, name, sha, ext, bytes, source_path) "
                              "VALUES (?,?,'document',?,?,?,?,?)", (did, n, dct["name"], dct["sha"], dct["ext"], dct["bytes"], dct["source_path"]))
         upd = {k: v for k, v in (("frequency", frequency), ("next_expected", next_expected), ("update_hint", update_hint),
-                                 ("retrieved_at", retrieved_at), ("script", script)) if v}
-        if dataset not in (None, ""):        # a new edition arrived: it counts as checked today
+                                 ("retrieved_at", retrieved_at), ("script", script), ("sketch", (sketch or "").strip()[:4000]),
+                                 ("origin", origin)) if v}
+        if dataset not in (None, ""):        # a new edition arrived: it counts as checked today; its files are stored
             upd["last_checked"] = now[:10]
+            store.db.execute("UPDATE dataset SET evicted_at = NULL WHERE id = ?", (did,))
         if upd:
             store.db.execute(f"UPDATE dataset SET {', '.join(f'{k} = ?' for k in upd)} WHERE id = ?", (*upd.values(), did))
         store.log("dataset", did, "insert" if n == 1 else "version", {"version": n, "tables": len(tables), "documents": len(docs)})
@@ -417,17 +498,29 @@ def add(store: Store, paths, title: str | None = None, description: str | None =
             linked = {"kind": "crosswalk"}
         if linked:
             warnings += _update_linked(store, did, linked)
+    dropped = dst.drop_sources(store, did, n, _row(store, did)["origin"]) if drop_source else None
     return {"dataset": did, "ref": f"dataset:{did}", "slug": slug, "version": n, **({"warnings": warnings} if warnings else {}),
+            **({"source_dropped": dropped} if dropped else {}),
             **({"text": True, "closed": closed} if text else {}),
             "tables": [{"table": t["table"], "file": t["name"], "rows": t["rows"], "columns": len(t["profile"]["columns"])} for t in tables],
             "documents": [d["name"] for d in docs], "skipped": skipped}
 
 
 def _looks_tabular(p: Path) -> bool:
+    """A .txt/.dat is a table when one delimiter occurs equally often (≥ 1) on its first lines. Prose – interview
+    transcripts, notes – is a document: long lines with only one or two commas do not count as a table."""
     with open(p, "r", encoding="utf-8", errors="replace") as f:
-        lines = [f.readline() for _ in range(5)]
-    seps = [max(line.count(c) for c in ";,\t|") for line in lines if line.strip()]
-    return len(seps) >= 2 and min(seps) >= 1 and len(set(seps)) == 1
+        lines = [ln for ln in (f.readline() for _ in range(5)) if ln.strip()]
+    if len(lines) < 2:
+        return False
+    for c in ";,\t|":
+        counts = {ln.count(c) for ln in lines}
+        if len(counts) == 1 and min(counts) >= 1:
+            n = counts.pop()
+            prose = n <= 2 and c == "," and sum(len(ln) for ln in lines) / len(lines) > 120
+            if not prose:
+                return True
+    return False
 
 
 # ------------------------------------------------------------------ description (local LLM)
@@ -435,6 +528,9 @@ PROMPT = """You describe a dataset for a research archive so that it can be foun
 given; never invent numbers. Datasets may be confidential – stay factual.
 
 Given by the owner (trust it): {given}
+
+If the owner gave a "sketch" (rough notes on what this is, how it was made, what matters), treat it as guidance: weave its points into
+the summaries and keywords, keep its facts, never contradict it, and do not copy it verbatim.
 
 Files and tables (column name: type, examples; rows):
 {tables}
@@ -451,6 +547,99 @@ Answer with one JSON object:
 For industry, topic and region use ONLY these values (zero to three each):
 {vocab}"""
 
+DOC_PROMPT = """You describe a collection of documents for a research archive (e.g. interview transcripts, field notes,
+reports, a codebook) so that it can be found later. Use only what is given; never invent numbers. The documents may be
+confidential and may contain personal data: never repeat names of private persons, describe their roles instead
+("a ward nurse", "the head of purchasing"); stay factual.
+
+Given by the owner (trust it): {given}
+
+If the owner gave a "sketch" (rough notes on what this is, how it was made, what matters), treat it as guidance: weave its points into
+the summaries and keywords, keep its facts, never contradict it, and do not copy it verbatim.
+
+Documents ({n} files):
+{listing}
+
+Beginning of the documents (short excerpts only, not the full texts):
+{excerpts}
+
+Answer with one JSON object:
+{{"title": "short title if none is given, else repeat it", "summary_en": "3-5 sentences: what the documents are (kind, number), who or what they cover (roles, organisations, setting), topics, how they can be used",
+ "summary_de": "the same in German", "keywords": ["8-15 short English keywords"],
+ "period": "time span covered or when they were made, e.g. '2026', or null", "geo": "countries/regions covered, e.g. 'CH', or null",
+ "unit_of_observation": "one document is …", "columns": {{}},
+ "industry": [], "topic": [], "region": []}}
+For industry, topic and region use ONLY these values (zero to three each):
+{vocab}"""
+
+# documents-only datasets (interview transcripts …): the description sees the beginning of a few documents, never more
+DOC_EXCERPT_FILES = 4               # documents read for the excerpt
+DOC_EXCERPT_CHARS = 6000            # characters of all excerpts together
+DOC_EXCERPT_PER_FILE = 2500         # characters of one document
+DOC_READ_BYTES = 2 * 1024 ** 2      # bytes of a text/HTML/XML part read
+DOC_PDF_PAGES = 3                   # pages of a PDF read (pdftotext)
+_DOC_ORDER = {"txt": 0, "md": 0, "docx": 1, "odt": 1, "rtf": 2, "html": 2, "htm": 2, "xhtml": 2, "pdf": 3, "pptx": 4, "xml": 5}
+_PPT_SLIDE = re.compile(r"ppt/slides/slide(\d+)\.xml")
+_RTF_CTRL = re.compile(r"\\[a-z]+-?\d* ?|[{}]")
+
+
+def doc_excerpt(path: Path, ext: str, limit: int = DOC_EXCERPT_PER_FILE) -> str:
+    """The beginning of a document as plain text (txt, md, docx, odt, pptx, html, xml, rtf, pdf; '' when unreadable),
+    at most `limit` characters. Only for the local model's description – never for a cloud model."""
+    import subprocess
+    import zipfile
+    from fundus.dataset_texts import _Lines
+
+    def strip_tags(xml: str) -> str:
+        p_ = _Lines()
+        p_.feed(xml)
+        p_.close()
+        return "".join(p_.buf)
+    try:
+        if ext == "pdf":
+            out = subprocess.run(["pdftotext", "-enc", "UTF-8", "-l", str(DOC_PDF_PAGES), str(path), "-"], capture_output=True, timeout=60)
+            raw = out.stdout.decode("utf-8", "replace")
+        elif ext in ("docx", "odt", "pptx"):
+            with zipfile.ZipFile(path) as z:
+                have = z.namelist()
+                names = (["word/document.xml"] if ext == "docx" else ["content.xml"] if ext == "odt" else
+                         sorted((n for n in have if _PPT_SLIDE.fullmatch(n)), key=lambda n: int(_PPT_SLIDE.fullmatch(n)[1]))[:20])
+                raw = strip_tags("".join(z.read(n)[:DOC_READ_BYTES].decode("utf-8", "replace") for n in names if n in have))
+        elif ext in ("txt", "dat", "md", "html", "htm", "xhtml", "xml", "rtf"):
+            with open(path, "rb") as f:
+                raw = f.read(DOC_READ_BYTES).decode("utf-8", "replace")
+            if ext in ("html", "htm", "xhtml", "xml"):
+                raw = strip_tags(raw)
+            elif ext == "rtf":
+                raw = _RTF_CTRL.sub(" ", raw)
+        else:                              # binary formats without a reader (.doc …): only the file name reaches the model
+            return ""
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile, subprocess.SubprocessError):
+        return ""
+    lines = [" ".join(x.split()) for x in raw.splitlines() if x.strip()]
+    return "\n".join(lines)[:limit]
+
+
+def doc_inputs(store: Store, d) -> dict:
+    """{files, listing, excerpts, chars, n} for the description of a documents-only dataset: the file list and the
+    beginning of up to DOC_EXCERPT_FILES documents (text formats first), at most DOC_EXCERPT_CHARS characters together."""
+    docs = _files(store, d["id"], d["current_version"], "document")
+    listing = "\n".join(f"- {x['name']} ({x['ext']}, {x['bytes'] or 0} bytes)" for x in docs[:200]) + \
+        (f"\n… and {len(docs) - 200} more" if len(docs) > 200 else "")
+    parts, used, total = [], [], 0
+    for x in sorted(docs, key=lambda r: (_DOC_ORDER.get(r["ext"], 9), r["name"].casefold())):
+        if len(used) >= DOC_EXCERPT_FILES or total >= DOC_EXCERPT_CHARS:
+            break
+        p = file_path(store, x["sha"], x["ext"])
+        t = doc_excerpt(p, x["ext"], min(DOC_EXCERPT_PER_FILE, DOC_EXCERPT_CHARS - total)) if p.is_file() else ""
+        if t:
+            parts.append(f"--- {x['name']} (beginning) ---\n{t}")
+            used.append(x["name"])
+            total += len(t)
+    return {"files": used, "listing": listing or "(none)", "excerpts": "\n\n".join(parts) or "(no readable text)",
+            "chars": total, "n": len(docs)}
+
+
 _llm = None
 
 
@@ -464,7 +653,7 @@ def _chat():
         return _llm
     from fundus.entities import OllamaChat
     # big datasets on a busy Spark (other sessions on the same model) need long: 30 min by default (1 Nov 2026, Falk)
-    return OllamaChat(model=LLM_MODEL, max_tokens=3000, timeout=DESCRIBE_TIMEOUT)
+    return OllamaChat(model=llm_model(), max_tokens=3000, timeout=DESCRIBE_TIMEOUT)
 
 
 def _vocab(store: Store) -> str:
@@ -504,6 +693,13 @@ def describe_one(store: Store, did: int, llm=None) -> dict:
         return _describe_answer(store, d, [], prompt, llm, {"input": text_input})
     tabs = _tables(store, d)
     lines, sample = [], "(no table)"
+    if not tabs and (d["holding"] or "stored") != "reference" and _files(store, d["id"], d["current_version"], "document"):
+        # documents only (interview transcripts, notes, reports): the beginning of a few documents, capped
+        inp = doc_inputs(store, d)
+        given = json.dumps({k: d[k] for k in ("title", "description", "sketch", "source_title", "publisher", "published", "project") if d[k]},
+                           ensure_ascii=False)
+        prompt = DOC_PROMPT.format(given=given, n=inp["n"], listing=inp["listing"], excerpts=inp["excerpts"], vocab=_vocab(store))
+        return _describe_answer(store, d, [], prompt, llm, {"input": {"documents": inp["files"], "excerpt_chars": inp["chars"]}})
     if (d["holding"] or "stored") == "reference":     # raw data stays where it is: README/Markdown and file listing only
         from fundus import dataset_catalog as cat
         listing, readme = cat.reference_inputs(store, d)
@@ -523,7 +719,7 @@ def describe_one(store: Store, did: int, llm=None) -> dict:
         finally:
             con.close()
     docs = [f["name"] for f in _files(store, d["id"], d["current_version"], "document")]
-    given = json.dumps({k: d[k] for k in ("title", "description", "source_title", "publisher", "published", "project") if d[k]}
+    given = json.dumps({k: d[k] for k in ("title", "description", "sketch", "source_title", "publisher", "published", "project") if d[k]}
                        | ({"documents": docs} if docs else {}), ensure_ascii=False)
     prompt = PROMPT.format(given=given, tables="\n".join(lines) or "(none)", sample=sample, vocab=_vocab(store))
     return _describe_answer(store, d, tabs, prompt, llm)
@@ -627,8 +823,17 @@ def _fold(t: str) -> str:
     return unicodedata.normalize("NFKD", (t or "").casefold()).encode("ascii", "ignore").decode()
 
 
-def _visible(d, include_internal: bool, project: str | None) -> bool:
-    return include_internal or d["visibility"] != "internal" or (project and d["project"] == _slug(project))
+def _visible(d, include_internal: bool, project: str | None, store: Store | None = None) -> bool:
+    """Internal datasets: only with include_internal or for their project – dataset.project, or (with store) a portal
+    project the dataset is assigned to (fundus.project_data)."""
+    if include_internal or d["visibility"] != "internal":
+        return True
+    if not project:
+        return False
+    if d["project"] == _slug(project):
+        return True
+    from fundus import project_data
+    return store is not None and project_data.is_assigned(store, d["id"], project)
 
 
 def _brief(store: Store, d, agg: dict | None = None) -> dict:
@@ -642,14 +847,21 @@ def _brief(store: Store, d, agg: dict | None = None) -> dict:
             agg["bytes"] = (loc or {}).get("bytes") or 0
     stale = agg["stale"] if "stale" in agg else stale_inputs(store, d)
     group = agg["publisher_group"] if "publisher_group" in agg else cat.publisher_group(store, d["publisher"])
+    if "projects" in agg:
+        in_projects = agg["projects"]
+    else:
+        from fundus import project_data
+        in_projects = project_data.dataset_projects(store, d["id"])
     life = d["lifecycle"] or "active"
     out = {"id": d["id"], "ref": f"dataset:{d['id']}", "slug": d["slug"], "title": d["title"],
            "summary": d["summary_de"] or d["summary_en"] or d["description"], "summary_en": d["summary_en"],
            "publisher": d["publisher"], "publisher_group": group, "published": d["published"], "period": d["period"], "geo": d["geo"],
-           "project": d["project"], "visibility": d["visibility"], "status": d["status"], "version": d["current_version"],
-           "lifecycle": life, "holding": d["holding"] or "stored",
+           "project": d["project"], "projects": in_projects,   # project: topic bucket; projects: portal projects it is assigned to
+           "visibility": d["visibility"], "status": d["status"], "version": d["current_version"],
+           "lifecycle": life, "holding": "evicted" if d["evicted_at"] else d["holding"] or "stored",
+           "origin": agg["origin"] if "origin" in agg else _storage().origin_of(store, d)["origin"],
            **({"superseded_by": d["superseded_by"], "successor": f"dataset:{d['superseded_by']}"} if life == "superseded" else {}),
-           "tables": agg["tables"], "rows": agg["rows"], "columns": agg["columns"], "columns_max": agg["columns_max"],
+           "tables": agg["tables"], "documents_n": agg.get("documents") or None, "rows": agg["rows"], "columns": agg["columns"], "columns_max": agg["columns_max"],
            "columns_total": agg["columns_total"],
            "bytes": agg["bytes"],   # a workbook once, not per sheet; a reference: the size of its location
            "formats": agg["formats"],
@@ -670,6 +882,11 @@ def _brief(store: Store, d, agg: dict | None = None) -> dict:
 def _texts():
     from fundus import dataset_texts
     return dataset_texts
+
+
+def _storage():
+    from fundus import dataset_storage
+    return dataset_storage
 
 
 def _text(store: Store, d) -> str:
@@ -720,11 +937,11 @@ def search(store: Store, text: str = "", project: str | None = None, include_int
     if act_type:
         where.append("act_type = ?")
         args.append(act_type)
-    if project:
-        where.append("project = ?")
-        args.append(_slug(project))
+    if project:              # its topic bucket (dataset.project) or assigned to that portal project (fundus.project_data)
+        where.append("(project = ? OR id IN (SELECT dataset_id FROM project_dataset WHERE project = ?))")
+        args += [_slug(project)] * 2
     rows = [d for d in store.db.execute(f"SELECT * FROM dataset WHERE {' AND '.join(where)} ORDER BY updated_at DESC", args)
-            if _visible(d, include_internal, visible_project or project)]
+            if _visible(d, include_internal, visible_project or project, store)]
     if code_system:
         cs = norm_system(code_system)
         rows = [d for d in rows if cs in {norm_system(v) for v in code_systems_of(d).values()} |
@@ -747,7 +964,7 @@ def search(store: Store, text: str = "", project: str | None = None, include_int
 def get(store: Store, ref, include_internal: bool = True, project: str | None = None) -> dict:
     from fundus import dataset_catalog as cat
     d = _row(store, ref)
-    if not _visible(d, include_internal, project):
+    if not _visible(d, include_internal, project, store):
         raise PermissionError(f"dataset {ref} is internal; pass include_internal=true or its project")
     out = {}
     life = d["lifecycle"] or "active"
@@ -762,11 +979,16 @@ def get(store: Store, ref, include_internal: bool = True, project: str | None = 
         loc = cat.location(store, d["id"], manifest=False) or {}
         out["notice"] = ((out["notice"] + " ") if out.get("notice") else "") + \
             f"REFERENZ: die Daten liegen unter {loc.get('path')}, nicht in Fundus gespeichert (keine Vorschau, keine Abfrage)."
+    if d["evicted_at"]:
+        out["notice"] = ((out["notice"] + " ") if out.get("notice") else "") + _storage().NOTICE + \
+            f" – ausgelagert am {d['evicted_at'][:10]}; Vorschau zeigt eine Stichprobe."
     out.update(_brief(store, d))
     ann = json.loads(d["annotation"] or "{}")
     meanings = ann.get("columns") or {}
-    out.update({k: d[k] for k in ("description", "summary_de", "source_title", "url", "license", "note", "created_at", "created_by",
+    out.update({k: d[k] for k in ("description", "sketch", "summary_de", "source_title", "url", "license", "note", "created_at", "created_by",
                                   "error", "described_at", "update_hint") if d[k]})
+    from fundus import project_data
+    out["projects"] = project_data.dataset_projects(store, d["id"], details=True)   # shown under these portal projects
     out["tracker_series"] = linked_series(store, d["id"])
     out["used_on_slides"] = [{"id": r["id"], "ref": f"{r['project']}/{r['slug']}", "title": r["title"]} for r in store.db.execute(
         "SELECT e.id, e.project, e.slug, e.title FROM exhibit_link l JOIN exhibit e ON e.id = l.exhibit_id "
@@ -787,6 +1009,7 @@ def get(store: Store, ref, include_internal: bool = True, project: str | None = 
     if ub:
         out["used_by"] = ub
     out["tables_detail"] = []
+    samples = _storage().samples_of(store, d["id"])
     for t in _tables(store, d):
         prof = json.loads(t["profile"] or "{}")
         for c in prof.get("columns", []):
@@ -800,10 +1023,16 @@ def get(store: Store, ref, include_internal: bool = True, project: str | None = 
                                      "bytes": t["bytes"], "path": str(file_path(store, t["parquet_sha"], "parquet")),
                                      "verified_at": t["verified_at"], "verified_ok": t["verified_ok"],
                                      "original_path": str(file_path(store, t["sha"], t["ext"])),
-                                     "download_url": url(t["sha"], t["ext"], t["name"]), "columns": prof.get("columns", [])})
+                                     "download_url": url(t["sha"], t["ext"], t["name"]), "columns": prof.get("columns", []),
+                                     "sha": t["sha"], "parquet_sha": t["parquet_sha"]})
+        if t["evicted_at"]:                  # data gone: checksums and profile stay, the sample stands in for the table
+            sm = samples.get(t["id"])
+            out["tables_detail"][-1].update({"evicted": True, "path": None, "original_path": None, "download_url": None,
+                                             **({"sample_path": sm["path"], "sample_rows": sm["rows"]} if sm else {})})
     out["documents"] = [{"id": x["id"], "file": x["name"], "format": x["ext"], "bytes": x["bytes"],
-                         "verified_at": x["verified_at"], "verified_ok": x["verified_ok"],
-                         "path": str(file_path(store, x["sha"], x["ext"])), "download_url": url(x["sha"], x["ext"], x["name"])}
+                         "verified_at": x["verified_at"], "verified_ok": x["verified_ok"], "sha": x["sha"],
+                         **({"evicted": True, "path": None, "download_url": None} if x["evicted_at"] else
+                            {"path": str(file_path(store, x["sha"], x["ext"])), "download_url": url(x["sha"], x["ext"], x["name"])})}
                         for x in _files(store, d["id"], d["current_version"], "document")]
     out["versions"] = _texts().versions(store, d)      # a text: validity per version, the one in force, files per version
     cat.detail_extras(store, d, out)
@@ -815,6 +1044,12 @@ def get(store: Store, ref, include_internal: bool = True, project: str | None = 
                                      "fundus_dataset(ref, action='at', at='YYYY-MM-DD') names the version valid at a date. "
                                      "The files are stored as delivered – parse or compare them only in a concrete analysis "
                                      "(Spark script, result as its own derived dataset)."}
+    out.update(_storage().detail(store, d))
+    if d["evicted_at"]:
+        out["how_to_use"] = ("Evicted: only metadata, column profiles, checksums and a sample (sample_path, ≤ 1000 rows) are "
+                             "stored. Request the data with fundus_dataset(ref, action='rehydrate') (runs in the background) "
+                             "or `fundus datasets rehydrate REF`; then load the tables as usual.")
+        return out
     out["how_to_use"] = ("Load a table directly: duckdb.sql(\"SELECT * FROM read_parquet('<path>')\") or "
                          "pandas.read_parquet('<path>'); or fundus_dataset(ref, action='query', sql=…) with the table names as views.")
     return out
@@ -844,9 +1079,14 @@ def preview(store: Store, ref, table=None, offset: int = 0, limit: int = 100, or
     d = _row(store, ref)
     t = _table(store, d, table)
     limit = max(1, min(int(limit), PREVIEW_MAX))
+    sample = None
+    if t["evicted_at"]:                       # evicted: served from the stored sample (≤ 1000 rows)
+        sample = _storage().samples_of(store, d["id"]).get(t["id"])
+        if not sample:
+            raise ValueError(_storage().NOTICE + " (für diese Tabelle gibt es keine Stichprobe)")
     con = _duck(store)
     try:
-        src = f"read_parquet({_q(file_path(store, t['parquet_sha'], 'parquet'))})"
+        src = f"read_parquet({_q(sample['path'] if sample else file_path(store, t['parquet_sha'], 'parquet'))})"
         cols = [r[0] for r in con.execute(f"DESCRIBE SELECT * FROM {src}").fetchall()]
         ob = ""
         if order:
@@ -857,8 +1097,12 @@ def preview(store: Store, ref, table=None, offset: int = 0, limit: int = 100, or
         rows = [[_jsonable(v) for v in r] for r in cur.fetchall()]
     finally:
         con.close()
-    return {"dataset": d["id"], "table": t["table_name"], "table_id": t["id"], "total": t["rows"], "offset": offset,
-            "columns": cols, "rows": rows}
+    out = {"dataset": d["id"], "table": t["table_name"], "table_id": t["id"], "total": t["rows"], "offset": offset,
+           "columns": cols, "rows": rows}
+    if sample:
+        out.update({"total": sample["rows"], "total_full": t["rows"], "sample": True,
+                    "notice": f"{_storage().NOTICE}. Vorschau aus der Stichprobe ({sample['rows']} von {t['rows']} Zeilen)."})
+    return out
 
 
 def _jsonable(v):
@@ -890,6 +1134,8 @@ def query(store: Store, ref, sql: str, limit: int = 500) -> dict:
     (main = largest) table is also `t`. Only SELECT/WITH; no file access, no writes; at most 2000 rows back, 60 s."""
     d = _row(store, ref)
     _refuse_reference(store, d)
+    if any(t["evicted_at"] for t in _tables(store, d)):
+        raise ValueError(_storage().NOTICE + " – Abfragen erst nach dem Anfordern; die Vorschau zeigt eine Stichprobe.")
     sql = (sql or "").strip().rstrip(";")
     if not re.match(r"(?is)^\s*(select|with)\b", sql) or ";" in sql or _FORBIDDEN.search(re.sub(r"'[^']*'", "''", sql)):
         raise ValueError("only one SELECT/WITH query over the dataset's tables (no file functions, no writes)")
@@ -966,6 +1212,10 @@ def update(store: Store, ref, changes: dict, actor: str = "cli") -> dict:
             raise ValueError(f"{k}: ISO month or date, e.g. 2027-09")
         elif k == "project":
             v = _slug(v) if v else None
+        elif k == "origin":
+            v = _storage().check_origin(v)
+        elif k == "recipe":
+            v = _storage().update_recipe(store, d, v)
         elif isinstance(v, str):
             v = v.strip() or None
         ch[k] = v
@@ -978,6 +1228,8 @@ def update(store: Store, ref, changes: dict, actor: str = "cli") -> dict:
             store.db.execute(f"UPDATE dataset SET {', '.join(f'{k} = ?' for k in ch)}, updated_at = ? WHERE id = ?",
                              (*ch.values(), datetime.now().strftime("%Y-%m-%d %H:%M:%S"), d["id"]))
             store.log("dataset", d["id"], "update", {k: {"old": d[k], "new": v} for k, v in ch.items()})
+            if "sketch" in ch:   # new notes for the local model: describe again (own description stays as it is)
+                store.db.execute("UPDATE dataset SET status = 'new' WHERE id = ?", (d["id"],))
         if linked:
             warnings += _update_linked(store, d["id"], linked)
         if inputs is not None:
@@ -1065,9 +1317,10 @@ def purge_removed(store: Store, days: int = 30, actor: str = "cli") -> dict:
     """Delete datasets removed more than `days` ago, with the files no other dataset uses."""
     cut = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
     ids = [r[0] for r in store.db.execute("SELECT id FROM dataset WHERE removed_at IS NOT NULL AND removed_at <= ?", (cut,))]
-    files = set()
+    files, samples = set(), set()
     with store.batch(actor):
         for did in ids:
+            samples |= {r[0] for r in store.db.execute("SELECT sha FROM dataset_sample WHERE dataset_id = ?", (did,))}
             for f in store.db.execute("SELECT sha, ext, parquet_sha FROM dataset_file WHERE dataset_id = ?", (did,)):
                 files.add((f["sha"], f["ext"]))
                 if f["parquet_sha"]:
@@ -1083,6 +1336,12 @@ def purge_removed(store: Store, days: int = 30, actor: str = "cli") -> dict:
         if p.exists():
             p.unlink()
             n += 1
+    for sha in samples:
+        if not store.db.execute("SELECT 1 FROM dataset_sample WHERE sha = ? LIMIT 1", (sha,)).fetchone():
+            p = _storage().sample_path(store, sha)
+            if p.exists():
+                p.unlink()
+                n += 1
     return {"purged": len(ids), "files_deleted": n}
 
 
@@ -1196,7 +1455,7 @@ def due(store: Store, older_than_days: int = 180, include_internal: bool = False
     out = []
     for d in store.db.execute("SELECT * FROM dataset WHERE removed_at IS NULL AND (frequency IS NOT NULL OR next_expected IS NOT NULL)"):
         r = due_reason(d, today, older_than_days)
-        if not r or not _visible(d, include_internal, project):
+        if not r or not _visible(d, include_internal, project, store):
             continue
         out.append({k: v for k, v in {"ref": f"dataset:{d['id']}", "slug": d["slug"], "title": d["title"], "publisher": d["publisher"], "frequency": d["frequency"],
                                       "next_expected": d["next_expected"], "last_checked": d["last_checked"], "version": d["current_version"],
@@ -1206,7 +1465,7 @@ def due(store: Store, older_than_days: int = 180, include_internal: bool = False
     for d in store.db.execute("SELECT DISTINCT d.* FROM dataset d JOIN dataset_input i ON i.dataset_id = d.id AND i.version = d.current_version "
                               "WHERE d.removed_at IS NULL"):
         st_ = stale_inputs(store, d)
-        if st_ and _visible(d, include_internal, project) and f"dataset:{d['id']}" not in have:
+        if st_ and _visible(d, include_internal, project, store) and f"dataset:{d['id']}" not in have:
             out.append({"ref": f"dataset:{d['id']}", "slug": d["slug"], "title": d["title"], "version": d["current_version"],
                         "project": d["project"], "reason": "inputs_updated", "stale_inputs": st_,
                         **({"update_hint": d["update_hint"]} if d["update_hint"] else {})})
@@ -1356,7 +1615,7 @@ def crosswalks(store: Store, system_from: str | None = None, system_to: str | No
     a, b = norm_system(system_from), norm_system(system_to)
     out = []
     for d in store.db.execute("SELECT * FROM dataset WHERE kind = 'crosswalk' AND removed_at IS NULL ORDER BY id"):
-        if not _visible(d, include_internal, project):
+        if not _visible(d, include_internal, project, store):
             continue
         meta = _json(d["crosswalk"], {})
         pairs = []
@@ -1379,7 +1638,7 @@ def crosswalk_lookup(store: Store, system_from: str, system_to: str, codes=None,
     whole mapping up to `limit` rows). at: an ISO date – only rows valid then (valid_from/valid_to columns). A crosswalk
     that only holds the other direction is read backwards (marked 'reverse'; weights then do not apply as they are)."""
     if not system_from or not system_to:
-        raise ValueError("system_from and system_to are needed (fundus_crosswalk() without them lists the crosswalks)")
+        raise ValueError("system_from and system_to are needed (fundus_dataset(action='crosswalk') without them lists the crosswalks)")
     found = crosswalks(store, system_from, system_to, include_internal, project)
     codes = [str(codes)] if isinstance(codes, (str, int)) else [str(c) for c in (codes or [])]
     a, b = norm_system(system_from), norm_system(system_to)
@@ -1428,7 +1687,7 @@ def crosswalk_lookup(store: Store, system_from: str, system_to: str, codes=None,
     missing = [c for c in codes if c not in {str(r.get("from_code")) for r in results}]
     return {"system_from": system_from, "system_to": system_to, "crosswalks": used, "mappings": results[:limit],
             "truncated": len(results) > limit, **({"not_found": missing} if missing else {}),
-            **({} if found else {"hint": f"no crosswalk {a} → {b}; fundus_crosswalk() lists the ones there are"})}
+            **({} if found else {"hint": f"no crosswalk {a} → {b}; fundus_dataset(action='crosswalk') lists the ones there are"})}
 
 
 def code_system_registry(store: Store, include_internal: bool = False, project: str | None = None) -> list[dict]:
@@ -1439,7 +1698,7 @@ def code_system_registry(store: Store, include_internal: bool = False, project: 
         k = norm_system(name)
         return reg.setdefault(k, {"system": name, "columns": [], "crosswalks": []})
     for d in store.db.execute("SELECT * FROM dataset WHERE removed_at IS NULL ORDER BY id"):
-        if not _visible(d, include_internal, project):
+        if not _visible(d, include_internal, project, store):
             continue
         for k, sysname in code_systems_of(d).items():
             entry(sysname)["columns"].append(f"dataset:{d['id']} {k}")
@@ -1468,7 +1727,7 @@ def inputs_of(store: Store, d, version: int | None = None) -> list[dict]:
     """Inputs of a dataset version with the version used and whether a newer one exists (stale)."""
     v = version or d["current_version"]
     out = []
-    for r in store.db.execute("SELECT i.*, x.title, x.current_version AS cur, x.visibility, x.removed_at FROM dataset_input i "
+    for r in store.db.execute("SELECT i.*, x.title, x.current_version AS cur, x.visibility, x.removed_at, x.evicted_at FROM dataset_input i "
                               "JOIN dataset x ON x.id = i.input_id WHERE i.dataset_id = ? AND i.version = ? ORDER BY i.input_id",
                               (d["id"], v)):
         item = {"ref": f"dataset:{r['input_id']}", "title": r["title"], "version": r["input_version"], "current_version": r["cur"],
@@ -1477,6 +1736,9 @@ def inputs_of(store: Store, d, version: int | None = None) -> list[dict]:
             item["stale"] = True
         if r["removed_at"]:
             item["removed"] = True
+        if r["evicted_at"]:
+            item["evicted"] = True
+            item["evicted_note"] = "Input ausgelagert, anforderbar"
         out.append(item)
     return out
 

@@ -184,7 +184,7 @@ class OllamaEmbedder:
                  keep_alive: str = KEEP_ALIVE):
         s = llm.settings()
         self.model, self.dim = model or s["model_embed"], dim or s["embed_dim"]
-        self.url, self.keep_alive, self.api = (url or s["url"]).rstrip("/"), keep_alive, s["api"]
+        self.url, self.keep_alive, self.api = (url or s.get("embed_url") or s["url"]).rstrip("/"), keep_alive, s["api"]
 
     def _post(self, path: str, body: dict, timeout: float) -> dict:
         req = urllib.request.Request(self.url + path, json.dumps(body).encode(), {"Content-Type": "application/json"})
@@ -243,7 +243,8 @@ class OllamaEmbedder:
 
     def embed_query(self, text: str, timeout: float = 4.0) -> np.ndarray:
         self.check_capacity(timeout=min(timeout, 1.5))
-        return self._embed([QUERY_INSTRUCT + text], timeout, 0)[0]
+        with llm.interactive():       # a search query: someone waits for it
+            return self._embed([QUERY_INSTRUCT + text], timeout, 0)[0]
 
 
 def capacity_ok(loaded: list[str], model: str, max_loaded: int = MAX_LOADED_MODELS) -> bool:

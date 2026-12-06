@@ -29,6 +29,25 @@ def _dataset(store, did=1, versions=1):
     store.db.commit()
 
 
+def test_prereg_external_keeps_original_freeze_time(store):
+    _series(store)
+    h = rs.create_hypothesis(store, "Personas match human answers", series="serie-8", direction="+", theory_refs=["A"])
+    rs.save_prereg_draft(store, h["id"], PREREG)
+    with pytest.raises(ValueError, match="future"):
+        rs.preregister_external(store, h["id"], "2999-01-01 10:00", "OSF X")
+    with pytest.raises(ValueError, match="source"):
+        rs.preregister_external(store, h["id"], "2026-06-07 15:46", " ")
+    with pytest.raises(ValueError, match="frozen_at"):
+        rs.preregister_external(store, h["id"], "7.6.2026", "OSF X")
+    h = rs.preregister_external(store, h["id"], "2026-06-07T15:46", "OSF ADYPE, sha256 in dataset:364")
+    p = h["prereg"]
+    assert p["frozen"] and p["sha_ok"] and p["frozen_at"] == "2026-06-07 15:46:00"
+    assert p["time_source"] == "external" and p["source"] == "external:OSF ADYPE, sha256 in dataset:364"
+    assert h["status"] == "preregistered"
+    with pytest.raises(PermissionError):
+        rs.preregister_external(store, h["id"], "2026-06-01 10:00", "OSF X")
+
+
 def test_prereg_required_fields_freeze_and_immutability(store):
     _series(store)
     h = rs.create_hypothesis(store, "Open-weight releases widen the scope of new wrapper firms", series="serie-8",
@@ -443,7 +462,8 @@ def test_import_after_mcp_result_and_changed_time_no_duplicate(store, tmp_path):
     rs.add_result(store2, h["id"], "inconclusive", effect="log-odds A vs B = -0.10", estimate=-0.10, ci_low=-0.30,
                   ci_high=0.10, n=3000)
     rep = ri.run(store2, root)
-    assert rep["changes"]["results_duplicate_skipped"] == 1
+    # skipped either as identical or because the MCP result is not older than verdict.json – never a second version
+    assert rep["changes"].get("results_duplicate_skipped", 0) + rep["changes"].get("results_skipped_mcp_newer", 0) >= 1
     assert [r["source"] for r in rs._results(store2, h["id"]) if not r["sample_run"]] == ["registered"]
     store2.close()
 
@@ -488,3 +508,45 @@ def test_dedupe_keeper_rules_and_readers(store):
     assert store.db.execute("SELECT count(*) FROM changelog WHERE action = 'duplicate'").fetchone()[0] == 5
     again = rs.dedupe(store, apply=True)
     assert again["groups"] == 0 and again["duplicates"] == 0                      # idempotent
+
+
+def test_import_stores_real_paths_behind_symlinks(store, tmp_path):
+    """A temporary import root made of symlinks must not end up in evidence or script paths (Series 10.3, 5 Nov 2026)."""
+    from fundus import research_import as ri
+    link_root = tmp_path / "imp"
+    link_root.mkdir()
+    for d in FIXTURE.iterdir():
+        (link_root / d.name).symlink_to(d.resolve())
+    ri.run(store, link_root)
+    refs = [r[0] for r in store.db.execute("SELECT ref FROM research_evidence WHERE kind = 'file'")]
+    scripts = " ".join(r[0] or "" for r in store.db.execute("SELECT scripts FROM hypothesis_result"))
+    assert refs and not any(str(link_root) in r for r in refs) and str(link_root) not in scripts
+    assert all(r.startswith(str(FIXTURE.resolve())) for r in refs)
+
+
+def test_reimport_respects_mcp_results_and_later_edits(store):
+    """MCP results are authoritative over verdict.json, and a re-import never undoes edits (Falk, 5 Nov 2026)."""
+    ri.run(store, FIXTURE)
+    h = rs.get_hypothesis(store, "H6.1")
+    n_before = store.db.execute("SELECT count(*) FROM hypothesis_result WHERE hypothesis_id = ?", (h["id"],)).fetchone()[0]
+    # a session records a newer result with other numbers through MCP, and adds a theory card
+    rs.add_result(store, h["id"], "supported", effect="MCP rerun: +0.30 [0.10, 0.50]", estimate=0.3, ci_low=0.1, ci_high=0.5,
+                  n=999, at="2099-01-01 00:00:00", actor="mcp")
+    rs.update_hypothesis(store, "H6.1", {"theory_refs": ["T1", "T9"]}, actor="mcp")
+    # verdict.json changes its time → would be a new import candidate
+    store.db.execute("UPDATE hypothesis_result SET at = '2000-01-01 00:00:00' WHERE hypothesis_id = ? AND source LIKE 'imported:%'",
+                     (h["id"],))
+    store.db.commit()
+    rep = ri.run(store, FIXTURE)
+    assert rep["changes"].get("results_skipped_mcp_newer", 0) >= 1
+    n_after = store.db.execute("SELECT count(*) FROM hypothesis_result WHERE hypothesis_id = ?", (h["id"],)).fetchone()[0]
+    assert n_after == n_before + 1                                  # only the MCP result was added
+    assert rs.get_hypothesis(store, "H6.1")["theory_refs"] == ["T1", "T9"]
+
+
+def test_sub_series_codes_keep_the_full_series_number(store):
+    # serie-11-2 gave F2.1 / H2.1 (only the last number of the slug) instead of F11.2.1 / H11.2.1
+    rs.create_series(store, "serie-11-2", "Sub-series")
+    h = rs.create_hypothesis(store, "A raises B", series="serie-11-2")
+    f = rs.create_finding(store, "B follows A", series="serie-11-2")
+    assert h["code"] == "H11.2.1" and f["code"] == "F11.2.1"

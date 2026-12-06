@@ -6,7 +6,7 @@
  * Abdeckung, Sichtbarkeit, neue Ausgaben, Lebenszyklus, Herkunft); gespeichert wird jedes Feld beim Verlassen.
  * Daten: GET /api/datasets?ref=…, /api/datasets/<id>/preview; POST /api/datasets/<id> {action}, /api/datasets/<id>/query.
  */
-import { el, svgEl, card, emptyNote, segmented, badge, confirmDialog, dl } from '../lib/dom.js';
+import { el, svgEl, card, emptyNote, segmented, badge, confirmDialog, dl, icon } from '../lib/dom.js';
 import * as fmt from '../lib/fmt.js';
 import { arr, kids, hp, api, cell, sqlDate, VIS, FREQ, DUE, LABELS, badges, periodText, periodYears, loadCatalog, dropCatalog,
   uploadDialog, copyText, tip, hideTip, glyph, compact, put, isText, validity } from './daten-lib.js';
@@ -19,7 +19,13 @@ const TABS = [
 // Text mit Fassungen: keine Tabellen – statt Spalten, Vorschau, Abfrage und Versionen der Reiter „Fassungen“ (Zeitleiste)
 const TEXT_TABS = ['ueberblick', 'fassungen', 'herkunft', 'verwendung', 'dateien'];
 const DATA_TABS = ['ueberblick', 'spalten', 'vorschau', 'abfrage', 'herkunft', 'versionen', 'verwendung', 'dateien'];
-const tabsOf = (d) => (isText(d) ? TEXT_TABS : DATA_TABS).map((v) => TABS.find((t) => t.value === v));
+// nur Dokumente (z. B. Interview-Transkripte): keine Tabellen – ohne Spalten, Vorschau und Abfrage
+const DOC_TABS = ['ueberblick', 'herkunft', 'versionen', 'verwendung', 'dateien'];
+const docsOnly = (d) => !isText(d) && d.holding !== 'reference' && !(d.tables > 0) && arr(d.documents).length > 0;
+const ORIGIN = [{ value: 'downloaded', label: 'heruntergeladen' }, { value: 'derived', label: 'abgeleitet' }, { value: 'own', label: 'eigene Daten' }];
+const ORIGIN_LONG = { downloaded: 'heruntergeladen (öffentliche Quelle, wiederbeschaffbar)', derived: 'abgeleitet (eigene Auswertung)', own: 'eigene Daten (Erhebung, Interviews, Kunde)' };
+const REHYD = { running: 'Anforderung läuft', done: 'zuletzt angefordert', failed: 'Anforderung fehlgeschlagen' };
+const tabsOf = (d) => (isText(d) ? TEXT_TABS : docsOnly(d) ? DOC_TABS : DATA_TABS).map((v) => TABS.find((t) => t.value === v));
 const ACT = [['law', 'Gesetz'], ['regulation', 'Verordnung (EU-Verordnung)'], ['directive', 'Richtlinie (EU-Richtlinie)'], ['ordinance', 'Verordnung (Ausführungsrecht)'],
   ['guideline', 'Leitlinie'], ['standard', 'Norm / Standard'], ['terms', 'Nutzungsbedingungen'], ['policy', 'Policy eines Anbieters'], ['other', 'anderer Text']];
 const TOOLS = {
@@ -109,6 +115,12 @@ export function render(root, ctx, ref, alive) {
     ver.addEventListener('click', () => uploadDialog(ctx, d, () => load()));
     const again = el('button.btn', { type: 'button' }, 'Neu beschreiben lassen');
     again.addEventListener('click', async () => { try { await api(`/${d.id}`, { action: 'redescribe' }); ctx.toast('In der Warteschlange – das lokale Modell beschreibt den Datensatz neu.'); } catch (e) { ctx.toast(e.message, 5000); } });
+    const req = d.holding === 'evicted' ? el('button.btn.btn--primary', { type: 'button', disabled: d.rehydrate?.state === 'running',
+      title: 'Holt die Rohdaten mit dem hinterlegten Rezept zurück (läuft im Hintergrund); gleiche Prüfsummen → gleiche Version, sonst neue Version' },
+    d.rehydrate?.state === 'running' ? 'Anforderung läuft …' : 'Datensatz anfordern') : null;
+    req?.addEventListener('click', async () => {
+      try { await api(`/${d.id}`, { action: 'rehydrate' }); ctx.toast('Angefordert – läuft im Hintergrund. Stand hier im Steckbrief.', 6000); load(); } catch (e) { ctx.toast(`Nicht angefordert: ${e.message}`, 6000); }
+    });
     const del = el('button.btn', { type: 'button' }, d.removed_at ? 'Wiederherstellen' : 'Löschen');
     del.addEventListener('click', async () => {
       if (!d.removed_at && !await confirmDialog({ title: 'Datensatz löschen?', text: `„${d.title}“ verschwindet aus Katalog und Suche und wird nach 30 Tagen endgültig gelöscht; bis dahin unter „Gelöscht“ wiederherstellbar. Wenn er nur veraltet ist: besser „ersetzt“ oder „zurückgezogen“ unter Bearbeiten › Lebenszyklus.`, confirmLabel: 'Löschen' })) return;
@@ -135,8 +147,9 @@ export function render(root, ctx, ref, alive) {
       ['Lizenz', d.license || '–'],
       ['Zeitraum', periodText(brief) || '–'],
       ['Region', d.geo || arr(d.tags?.region).map((r) => r.toUpperCase()).join(', ') || '–'],
-      ['Umfang', d.holding === 'reference' ? 'Referenz – nicht in Fundus gelesen' : kids(`${fmt.int(d.rows)} Zeilen`, d.tables > 1 ? `${fmt.int(d.tables)} Tabellen` : '1 Tabelle', cols != null ? `${fmt.int(cols)} Spalten${d.tables > 1 ? ' (grösste Tabelle)' : ''}` : null).join(' · ')],
-      ['Grösse', d.holding === 'reference' ? fmt.bytes(d.location?.bytes) : fmt.bytes(d.bytes)],
+      ['Umfang', d.holding === 'reference' ? 'Referenz – nicht in Fundus gelesen' : docsOnly(d) ? `${fmt.int(arr(d.documents).length)} ${arr(d.documents).length === 1 ? 'Dokument' : 'Dokumente'}` : kids(`${fmt.int(d.rows)} Zeilen`, d.tables > 1 ? `${fmt.int(d.tables)} Tabellen` : '1 Tabelle', cols != null ? `${fmt.int(cols)} Spalten${d.tables > 1 ? ' (grösste Tabelle)' : ''}` : null).join(' · ')],
+      ['Grösse', d.holding === 'reference' ? fmt.bytes(d.location?.bytes) : d.holding === 'evicted' ? `${fmt.bytes(d.bytes)} (ausgelagert)` : fmt.bytes(d.bytes)],
+      ['Herkunftsart', d.origin ? `${LABELS.origin?.[d.origin] ?? d.origin}${d.origin_source === 'inferred' ? ' (vermutet)' : ''}` : '–'],
       ['Version', `${d.version}${arr(d.versions)[0]?.created_at ? ` vom ${fmt.date(sqlDate(arr(d.versions)[0].created_at))}` : ''}`],
       ['Sichtbarkeit', d.visibility === 'internal' ? 'intern (Kunde oder eigene Daten)' : 'öffentlich'],
       ['Zuletzt genutzt', d.uses?.last ? `${fmt.ago(sqlDate(d.uses.last))}` : d.uses ? 'noch nie' : '–']);
@@ -152,16 +165,72 @@ export function render(root, ctx, ref, alive) {
     const pred = arr(d.predecessors ?? (d.predecessor ? [d.predecessor] : []));
     put(head, 
       el('div.dk-sb__top', el('span.label', kids('Steckbrief', d.ref, d.version > 1 ? `Version ${d.version}` : null).join(' · ')),
-        el('div.row.dk-sb__actions', editB, ver, again, del)),
+        el('div.row.dk-sb__actions', req, editB, ver, again, del)),
       el('h1.dk-sb__title', d.title),
       el('div.dk-badges', badges(brief, cat)),
       life,
       d.notice && !life ? el('div.alert.alert--info', d.notice) : null,
+      d.rehydrate ? el(`div.alert${d.rehydrate.state === 'failed' ? '.alert--error' : '.alert--info'}`, `${REHYD[d.rehydrate.state] ?? d.rehydrate.state}`,
+        d.rehydrate.started ? ` (gestartet ${fmt.dateTime(sqlDate(d.rehydrate.started))})` : '',
+        d.rehydrate.result ? ` – Ergebnis: ${d.rehydrate.result === 'identical' ? 'identisch, gleiche Version wiederhergestellt' : d.rehydrate.result === 'new_version' ? 'abweichend, als neue Version abgelegt' : d.rehydrate.result}` : '',
+        d.rehydrate.error ? ` – ${d.rehydrate.error}` : '') : null,
       pred.length ? el('p.small.muted', 'Nachfolger von ', pred.map((x, i) => el('span', i ? ', ' : '', el('a', { href: `#daten?d=${x.slug ?? x.id}` }, x.ref ?? `dataset:${x.id}`)))) : null,
       el('dl', { class: isText(d) ? 'dk-facts dk-facts--text' : 'dk-facts' }, facts.map(([k, v]) => el('div', el('dt', k), el('dd', { title: typeof v === 'string' ? v : null }, v)))),
+      projectsLine(),
       cite,
       d.status === 'failed' ? el('div.alert.alert--error', `Beschreibung fehlgeschlagen: ${d.error ?? ''}`) : null);
-    back.href = lastCatalog();
+    // aus einem Projekt geöffnet (#daten?d=…&p=<projekt>): zurück zum Projekt, sonst zum Katalog
+    const fromP = hp().get('p');
+    if (fromP) {
+      const pr = arr(d.projects).find((x) => x.project === fromP);
+      back.href = `#folien?p=${encodeURIComponent(fromP)}`;
+      back.textContent = `← ${pr?.title || fromP}`;
+    } else { back.href = lastCatalog(); back.textContent = '← Katalog'; }
+  }
+
+  // ---------------------------------------------------------------- Projekte (Daten in Projekten)
+  /** „Projekte“: in welchen Projekten der Datensatz erscheint (Seitenleiste, unter den Foliensätzen) – zuordnen, entfernen. */
+  function projectsLine() {
+    const ps = arr(d.projects);
+    const chips = ps.map((x) => {
+      const rm = el('button.dk-pchip__x', { type: 'button', 'aria-label': `Aus Projekt ${x.title || x.project} entfernen`, title: 'Aus dem Projekt entfernen (der Datensatz bleibt)' }, '×');
+      rm.addEventListener('click', () => assignTo(x.project, 'unassign'));
+      return el('span.dk-pchip', el('a.dk-pchip__link', { href: `#folien?p=${encodeURIComponent(x.project)}`, title: x.title ? `${x.title} (${x.project})` : x.project },
+        icon('ic-folder', 'dk-pchip__ic'), el('span', x.title || x.project)), rm);
+    });
+    const open = el('button.btn.btn--small.btn--ghost', { type: 'button' }, 'Einem Projekt zuordnen …');
+    const form = el('div.dk-passign', { hidden: true });
+    open.addEventListener('click', async () => {
+      open.style.display = 'none'; form.hidden = false;
+      const known = await projectList();
+      const have = new Set(ps.map((x) => x.project));
+      const inp = el('input.input.dk-passign__in', { type: 'text', list: 'dk-proj-list', placeholder: 'Projekt wählen oder neue Kennung eingeben', 'aria-label': 'Projekt' });
+      const list = el('datalist#dk-proj-list', known.filter((x) => !have.has(x.project)).map((x) => el('option', { value: x.project }, x.title || x.project)));
+      const go = el('button.btn.btn--small.btn--primary', { type: 'button' }, 'Zuordnen');
+      const cancel = el('button.btn.btn--small', { type: 'button' }, 'Abbrechen');
+      const submit = () => {
+        const v = inp.value.trim();
+        const byTitle = known.find((x) => (x.title || '').toLowerCase() === v.toLowerCase());
+        if (v) assignTo(byTitle ? byTitle.project : v, 'assign'); else inp.focus();
+      };
+      go.addEventListener('click', submit);
+      inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); submit(); } if (e.key === 'Escape') cancel.click(); });
+      cancel.addEventListener('click', () => { form.hidden = true; open.style.display = ''; open.focus(); });
+      put(form, inp, list, go, cancel);
+      inp.focus();
+    });
+    return el('div.dk-projects', el('span.dk-projects__label', 'Projekte'),
+      el('div.dk-projects__chips', chips.length ? chips : el('span.small.muted', 'keinem Projekt zugeordnet'), open, form));
+  }
+
+  async function assignTo(project, action) {
+    try {
+      d = await api(`/${d.id}`, { action, project });
+      dropCatalog();
+      ctx.toast(action === 'assign' ? 'Dem Projekt zugeordnet – erscheint dort unter den Foliensätzen.' : 'Aus dem Projekt entfernt.');
+      built.clear(); draw();
+      ctx.refreshNav?.();
+    } catch (e) { ctx.toast(`Nicht gespeichert: ${e.message}`, 6000); }
   }
 
   function copyBtn(label, text) {
@@ -193,13 +262,16 @@ export function render(root, ctx, ref, alive) {
       card({ title: 'Beschreibung', accent: 'Beschreibung', cls: 'dk-edit__card' },
         el('label.ds-row', el('span.label', 'Titel'), title),
         field('description', 'Eigene Beschreibung (Herkunft, Erhebung, Besonderheiten)', true),
+        field('sketch', 'Skizze für das lokale Modell (Stichworte – fliesst in die Beschreibung ein; Ändern löst eine neue Beschreibung aus)', true),
         el('div.ds-row', el('span.label', 'Sichtbarkeit'), vis.el)),
       card({ title: 'Quelle und Abdeckung', accent: 'Quelle', cls: 'dk-edit__card' },
         el('div.ds-grid', field('publisher', 'Herausgeber'), field('source_title', 'Titel der Quelle'), field('url', 'URL'), field('license', 'Lizenz'),
-          field('published', 'Veröffentlicht'), field('period', 'Zeitraum'), field('geo', 'Region'), field('project', 'Projekt'))),
+          field('published', 'Veröffentlicht'), field('period', 'Zeitraum'), field('geo', 'Region'), field('project', 'Bereich (Kennung)'))),
       card({ title: 'Herkunft', accent: 'Herkunft', cls: 'dk-edit__card', sub: 'Wann und womit die Daten geholt wurden – erscheint im Zitat und im Reiter „Herkunft“.' },
         el('div.ds-grid', field('retrieved_at', 'Abgerufen am', false, 'date'), field('script', 'Skript (Pfad)')),
         field('update_hint', 'Wo und wie neue Ausgaben prüfen (Download-URL, Skript zum Neuaufbau)', true),
+        el('div.ds-row', el('span.label', `Herkunftsart${d.origin_source === 'inferred' ? ' (vermutet – Klick legt sie fest)' : ''}`),
+          segmented(ORIGIN, d.origin_source === 'set' ? d.origin : null, (v) => save({ origin: v }, 'Herkunftsart gespeichert.'), 'Herkunftsart').el),
         scope ? el('div.ds-row', el('span.label', 'Tabellen'), scope.el) : null),
       card({ title: 'Neue Ausgaben', accent: 'Ausgaben', cls: 'dk-edit__card', sub: 'Für regelmässig erscheinende Daten: Fundus erinnert Sessions daran (fundus_update_targets) und zeigt „Update fällig“.' },
         el('div.ds-grid', el('label.ds-row', el('span.label', 'Rhythmus'), fsel), el('label.ds-row', el('span.label', 'Nächste Ausgabe erwartet'), nxt))),
@@ -381,6 +453,7 @@ export function render(root, ctx, ref, alive) {
     if (d.holding === 'reference') return card({}, emptyNote(`Referenz: liegt unter ${d.location?.path ?? 'ihrem Pfad'}, nicht in Fundus gespeichert – keine Vorschau.`));
     if (!tabs.length) return card({}, emptyNote('Keine Tabelle.'));
     const t = tabs[Math.min(tableIdx, tabs.length - 1)];
+    const ev = t.evicted ? el('div.alert.alert--info', `Ausgelagert – die Vorschau zeigt eine Stichprobe von ${fmt.int(t.sample_rows ?? 0)} der ${fmt.int(t.rows)} Zeilen. Die vollständigen Daten mit „Datensatz anfordern“ zurückholen.`) : null;
     const grid = el('div.ds-grid-prev');
     const pager = el('div.row.ds-pager');
     const big = (t.rows ?? 0) >= 5000000;      // Sortieren liest dann die ganze Tabelle auf dem Server (der Browser bekommt nur 100 Zeilen)
@@ -406,13 +479,14 @@ export function render(root, ctx, ref, alive) {
     }
     page();
     const pick = tabs.length > 1 ? el('p.small.muted', 'Tabelle ', el('strong', t.table), tabs.length > 1 ? ' – andere Tabelle im Reiter „Tabellen und Spalten“ wählen.' : '') : null;
-    return card({ title: 'Vorschau', accent: 'Vorschau', sub: 'Der Browser lädt immer nur 100 Zeilen, egal wie gross die Tabelle ist. Klick auf eine Spalte sortiert.' }, pick, pager, grid);
+    return card({ title: 'Vorschau', accent: 'Vorschau', sub: 'Der Browser lädt immer nur 100 Zeilen, egal wie gross die Tabelle ist. Klick auf eine Spalte sortiert.' }, ev, pick, pager, grid);
   }
 
   // ---------------------------------------------------------------- Abfrage
   function queryTab() {
     const tabs = arr(d.tables_detail);
     if (d.holding === 'reference') return card({}, emptyNote(`Referenz: liegt unter ${d.location?.path ?? 'ihrem Pfad'}, nicht in Fundus gespeichert – keine Abfrage.`));
+    if (d.holding === 'evicted') return card({}, emptyNote('Ausgelagert – Metadaten und Stichprobe vorhanden, Abfragen erst nach „Datensatz anfordern“ (die Vorschau zeigt die Stichprobe).'));
     if (!tabs.length) return card({}, emptyNote('Keine Tabelle.'));
     const ta = el('textarea.input.ds-sql', { rows: 5, spellcheck: 'false', 'aria-label': 'SQL' });
     const first = tabs[0];
@@ -449,6 +523,11 @@ export function render(root, ctx, ref, alive) {
       ['Abgerufen am', d.retrieved_at ? fmt.date(sqlDate(d.retrieved_at)) : '–'],
       ['Skript', d.script ? el('code.dk-code', d.script) : '–'],
       ['Neue Ausgaben', d.update_hint ? el('span.dk-hint', d.update_hint) : '–'],
+      ['Herkunftsart', d.origin ? `${ORIGIN_LONG[d.origin] ?? d.origin}${d.origin_source === 'inferred' ? ` – vermutet: ${d.origin_reason ?? ''}` : ''}` : '–'],
+      ['Rezept', d.recipe_ok ? kids(arr(d.recipe?.download_urls).length ? `${arr(d.recipe.download_urls).length} Download-Link(s)` : null,
+        d.recipe?.command ? 'Befehl' : null, d.recipe?.script ? 'Skript' : null, arr(d.recipe?.source_urls).length ? 'Quell-URL' : null,
+        d.recipe?.expected_checksums ? `${d.recipe.expected_checksums} Prüfsummen` : null).join(' · ') : 'keines (nicht auslagerbar)'],
+      d.holding === 'evicted' ? ['Ausgelagert am', fmt.dateTime(sqlDate(d.evicted_at))] : null,
       ['In Fundus seit', `${fmt.dateTime(sqlDate(d.created_at))}${d.created_by ? ` · ${d.created_by}` : ''}`]));
     return el('div.dk-prov',
       card({ title: 'Stammbaum', accent: 'Stammbaum', sub: 'Woraus der Datensatz aufgebaut ist (links) und was darauf aufbaut (rechts), je zwei Stufen. Klick öffnet den Datensatz.' }, lin),
@@ -457,7 +536,8 @@ export function render(root, ctx, ref, alive) {
         ins.length ? card({ title: 'Aufgebaut aus', accent: 'aus' },
           el('ul.dk-life__list', ins.map((x) => el('li', link(x), el('div.small.muted', `Version ${x.version}`,
             x.stale ? el('span', ' ', badge(`neuere Version ${x.current_version}`, 'warn')) : null,
-            x.visibility === 'internal' ? el('span', ' ', badge('intern', 'warn')) : null, x.note ? ` · ${x.note}` : ''))))) : null));
+            x.visibility === 'internal' ? el('span', ' ', badge('intern', 'warn')) : null,
+            x.evicted ? el('span', ' ', badge('Input ausgelagert, anforderbar', 'accent')) : null, x.note ? ` · ${x.note}` : ''))))) : null));
   }
 
   function lineage() {
@@ -521,9 +601,9 @@ export function render(root, ctx, ref, alive) {
         continue;
       }
       const g = svgEl(me ? 'g' : 'a', { class: `dk-lin__node${me ? ' is-me' : ''}${n.visibility === 'internal' ? ' is-internal' : ''}`, href: me ? null : `#daten?d=${String(n.ref).split(':')[1]}` },
-        svgEl('title', {}, `${n.ref} ${title}`),
+        svgEl('title', {}, `${n.ref} ${title}${n.evicted ? ` – ${n.note ?? 'ausgelagert, anforderbar'}` : ''}`),
         svgEl('rect', { x, y, width: NW, height: NH, rx: 7 }),
-        svgEl('text', { x: x + 10, y: y + 16, class: 'dk-lin__ref' }, `${n.ref}${n.visibility === 'internal' ? ' · intern' : ''}`),
+        svgEl('text', { x: x + 10, y: y + 16, class: 'dk-lin__ref' }, `${n.ref}${n.visibility === 'internal' ? ' · intern' : ''}${n.evicted ? ' · ausgelagert' : ''}`),
         svgEl('text', { x: x + 10, y: y + 31, class: 'dk-lin__t' }, title.length > max ? `${title.slice(0, max - 1)}…` : title));
       s.append(g);
     }
@@ -763,6 +843,16 @@ export function render(root, ctx, ref, alive) {
 }
 
 /** Zurück in den Katalog mit den zuletzt gesetzten Filtern (daten-katalog.js merkt sie sich). */
+/** Projekte für „Einem Projekt zuordnen …“: aus der Projektliste der Seitenleiste (GET /api/exhibits). */
+async function projectList() {
+  try {
+    const r = await fetch('/api/exhibits', { cache: 'no-store' });
+    if (!r.ok) return [];
+    return ((await r.json()).projects ?? []).map((p) => ({ project: p.project, title: p.title }))
+      .sort((a, b) => (a.title || a.project).localeCompare(b.title || b.project, 'de', { sensitivity: 'base' }));
+  } catch { return []; }
+}
+
 function lastCatalog() {
   try { return sessionStorage.getItem('fundus-daten-katalog') || '#daten'; } catch { return '#daten'; }
 }

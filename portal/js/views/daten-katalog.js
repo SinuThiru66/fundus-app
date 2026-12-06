@@ -1,13 +1,16 @@
 /**
- * Datensätze › Katalog (#daten, #daten?q=…&topic=ai|ml&sort=…&view=table&r=1): Kennzahlen, „Frage an den Bestand“
- * (lokales Modell, einklappbar), Facetten links (Anzahl je Wert reagiert auf die übrigen Filter; schmal als Schublade),
- * Suche (im Browser über Titel, Zusammenfassung, Schlagworte, Herausgeber; ab 3 Zeichen zusätzlich die Server-Suche, die
- * auch Spaltennamen und -bedeutungen kennt), Sortierung, Karten oder dichte Tabelle mit Zeitraum-Leiste auf gemeinsamer
- * Achse. Alles Filtern und Sortieren läuft im Browser über den ganzen Katalog (GET /api/datasets/catalog).
+ * Datensätze › Katalog (#daten, #daten?q=…&topic=ai|ml&sort=…&view=cards&r=1&i=<id>): Kennzahlen als eine Zeile
+ * (ausklappbar), „Frage an den Bestand“ (lokales Modell, einklappbar), Facetten links (Anzahl je Wert reagiert auf die
+ * übrigen Filter; schmal als Schublade), Suche (im Browser über Titel, Zusammenfassung, Schlagworte, Herausgeber; ab 3
+ * Zeichen zusätzlich die Server-Suche, die auch Spaltennamen und -bedeutungen kennt), Sortierung, dichte Tabelle (Standard,
+ * 28-px-Zeilen: Ref, Titel, Projekt, Zeitraum, Zustand, Verwendet in) oder Karten. Ein Klick auf eine Zeile öffnet rechts
+ * den Inspector (daten-inspektor.js, Einzelheiten erst dann vom Server), Doppelklick den Steckbrief. Tasten J/K, Enter, Esc.
+ * Alles Filtern und Sortieren läuft im Browser über die schlanke Liste (GET /api/datasets/catalog?slim=1).
  */
 import { el, svgEl, emptyNote, segmented, badge } from '../lib/dom.js';
 import * as fmt from '../lib/fmt.js';
-import { arr, kids, hp, api, loadCatalog, FACETS, facetLabel, facetOrder, badges, glyphs, figures, periodText, compact, put, isText } from './daten-lib.js';
+import { arr, kids, hp, api, loadCatalog, FACETS, facetLabel, facetOrder, badges, figures, periodText, compact, put, isText, DUE } from './daten-lib.js';
+import * as inspector from './daten-inspektor.js';
 
 const SORTS = [
   { value: 'relevant', label: 'Relevanz' }, { value: 'new', label: 'Neueste zuerst' }, { value: 'big', label: 'Grösste zuerst' },
@@ -19,11 +22,13 @@ const ASC = new Set(['title', 'publisher', 'period']);   // natürliche Richtung
 const DUE_RANK = { overdue: 3, never_checked: 2, stale_check: 1 };
 const STATE_ORDER = ['update_due', 'stale', 'dormant', 'used', 'slides'];
 let askOpen = false;   // „Frage an den Bestand“ aufgeklappt (bleibt beim Wechsel der Reiter)
+let kpiOpen = false;   // Kennzahlen als Kacheln ausgeklappt
 
 export function render(root, ctx, alive) {
   const p = hp();
   const st = {
-    q: p.get('q') ?? '', sort: p.get('sort') ?? 'relevant', rev: p.get('rev') === '1', view: p.get('view') === 'table' ? 'table' : 'cards',
+    q: p.get('q') ?? '', sort: p.get('sort') ?? 'relevant', rev: p.get('rev') === '1', view: p.get('view') === 'cards' ? 'cards' : 'table',
+    pick: p.get('i') ? Number(p.get('i')) : null, cursor: -1, shown: [],
     removed: p.get('r') === '1', sel: {}, open: {}, more: new Set(), limit: PAGE, server: null, serverQ: '', cat: null,
   };
   for (const f of FACETS) {
@@ -31,7 +36,9 @@ export function render(root, ctx, alive) {
     if (v) st.sel[f.key] = new Set(v.split('|').filter(Boolean));
   }
 
-  const kpis = el('div.dk-kpis');
+  const kline = el('div.dk-kline');
+  const kpis = el('div.dk-kpis', { hidden: !kpiOpen });
+  const inspBox = el('aside.dk-insp', { 'aria-label': 'Datensatz im Detail', hidden: true });
   const q = el('input.input.dk-q', { type: 'search', placeholder: 'Suchen – Thema, Spalte, Herausgeber, dataset:123 …', value: st.q, 'aria-label': 'Datensätze suchen' });
   const sort = el('select.input.dk-sort', { 'aria-label': 'Sortierung' }, SORTS.map((s) => el('option', { value: s.value }, s.label)));
   sort.value = st.sort;
@@ -43,8 +50,9 @@ export function render(root, ctx, alive) {
   const results = el('div.dk-results');
   const legacy = el('p.small.muted.dk-legacy', { hidden: true });
 
-  root.append(kpis, askBox(alive), legacy,
-    el('div.dk-layout', facets, el('div.dk-main', el('div.dk-toolbar', q, sort, view.el, fbtn), info, results)), backdrop);
+  const ask = askBox(alive, () => st.cat?.model);
+  const layout = el('div.dk-layout', facets, el('div.dk-main', el('div.dk-toolbar', q, sort, view.el, fbtn), info, results), inspBox);
+  root.append(kline, kpis, ask, legacy, layout, backdrop);
 
   // ---- Ereignisse
   let tmr, stmr;
@@ -80,7 +88,7 @@ export function render(root, ctx, alive) {
   async function load(force) {
     put(results, el('div.dk-skel', Array.from({ length: 6 }, () => el('div.dk-skel__card'))));
     try {
-      const cat = await loadCatalog({ removed: st.removed, force });
+      const cat = await loadCatalog({ removed: st.removed, force, slim: true });
       if (!alive()) return;
       st.cat = cat;
       for (const d of arr(cat.datasets)) d._fv ??= Object.fromEntries(FACETS.map((f) => [f.key, f.of(d)]));
@@ -88,12 +96,38 @@ export function render(root, ctx, alive) {
       legacy.textContent = cat.legacy ? 'Der Fundus-Server liefert den Katalog noch im alten Format: Nutzung, Lebenszyklus, Referenzen und Prüfsummen erscheinen nach dem nächsten Neustart des Servers.' : '';
       drawKpis();
       draw();
+      ctx.setStatus?.('ok', `verbunden · ${fmt.int(arr(cat.datasets).length)} Datensätze`);
       if (st.q) serverSearch();
+      if (st.pick && st.view === 'table') pick(st.pick, false);
     } catch (e) { put(results, el('div.alert.alert--error', `Katalog nicht ladbar: ${e.message}`)); }
   }
 
-  // ---- Kennzahlen
+  // ---- Kennzahlen: eine Zeile, ausklappbar zu Kacheln
+  function drawKline() {
+    const s = st.cat.stats ?? {};
+    const item = (n, label, opts = {}) => {
+      if (n === null || n === undefined) return null;
+      const node = el(opts.onClick ? 'button.dk-kline__i' : 'span.dk-kline__i', { type: opts.onClick ? 'button' : null, title: opts.title ?? null,
+        class: `dk-kline__i${opts.tone ? ` dk-kline__i--${opts.tone}` : ''}` }, el('strong', fmt.int(n)), ` ${label}`);
+      if (opts.onClick) node.addEventListener('click', opts.onClick);
+      return node;
+    };
+    const only = (key, v) => () => { st.sel = { [key]: new Set([v]) }; st.q = ''; q.value = ''; st.limit = PAGE; draw(); };
+    const more = el('button.dk-kline__more', { type: 'button', 'aria-expanded': String(kpiOpen) }, kpiOpen ? 'Kennzahlen einklappen ▴' : 'Kennzahlen ausklappen ▾');
+    more.addEventListener('click', () => { kpiOpen = !kpiOpen; kpis.hidden = !kpiOpen; drawKline(); });
+    const askBtn = el('button.dk-kline__more', { type: 'button', 'aria-expanded': String(ask.open) }, 'Frage an den Bestand');
+    askBtn.addEventListener('click', () => { ask.open = !ask.open; });
+    put(kline,
+      item(s.datasets, s.datasets === 1 ? 'Datensatz' : 'Datensätze'),
+      item(s.internal, 'intern', { onClick: only('visibility', 'internal'), title: 'Nur interne zeigen' }),
+      item(s.update_due, 'Update fällig', { onClick: only('state', 'update_due'), tone: s.update_due ? 'warn' : null, title: 'Neue Ausgabe erschienen oder erwartet – nur diese zeigen' }),
+      item(arr(st.cat.datasets).filter((d) => d.uses_30d > 0).length, 'in 30 Tagen abgefragt', { onClick: only('state', 'used'), title: 'In den letzten 30 Tagen von Sessions genutzt' }),
+      s.evicted ? item(s.evicted, 'ausgelagert (anforderbar)', { onClick: only('holding', 'evicted'), title: 'Rohdaten ausgelagert – Metadaten und Stichprobe vorhanden, Daten auf Anfrage' }) : null,
+      s.texts ? item(s.texts, 'Texte mit Fassungen', { onClick: only('kind', 'text') }) : null,
+      el('span.bl-grow'), askBtn, more);
+  }
   function drawKpis() {
+    drawKline();
     const s = st.cat.stats ?? {};
     const stored = (s.bytes_original ?? 0) + (s.bytes_parquet ?? 0);
     const tile = (label, value, foot, opts = {}) => {
@@ -171,7 +205,8 @@ export function render(root, ctx, alive) {
     for (const f of FACETS) if (st.sel[f.key]?.size) h.set(f.key, [...st.sel[f.key]].join('|'));
     if (st.sort !== 'relevant') h.set('sort', st.sort);
     if (st.rev) h.set('rev', '1');
-    if (st.view === 'table') h.set('view', 'table');
+    if (st.view === 'cards') h.set('view', 'cards');
+    if (st.pick) h.set('i', String(st.pick));
     if (st.removed) h.set('r', '1');
     const s = `#daten${h.toString() ? `?${h}` : ''}`;
     if (location.hash !== s) history.replaceState(null, '', s);
@@ -186,6 +221,8 @@ export function render(root, ctx, alive) {
     drawFacets(base);
     drawInfo(shown.length);
     const list = shown.slice(0, st.limit);
+    st.shown = list;
+    st.cursor = list.findIndex((d) => d.id === st.pick);
     if (!shown.length) {
       put(results, emptyNote(st.removed ? 'Nichts gelöscht.' : arr(st.cat.datasets).length ? 'Kein Datensatz passt zu Suche und Filtern.' : 'Noch keine Datensätze. „Hochladen …“ oder in einer Claude-Session mit fundus_dataset_add.'));
       return;
@@ -270,48 +307,84 @@ export function render(root, ctx, alive) {
       d._srvOnly ? el('p.small.muted.dk-card__why', 'gefunden über Spalten oder Beschreibung') : null);
   }
 
-  // ---- Tabelle
+  // ---- Tabelle (dicht, 28 px): Ref, Titel, Projekt, Zeitraum, Zustand, Verwendet in
+  const projTitle = (v) => facetLabel(st.cat, 'project', v);
+  function stateCell(d) {
+    const parts = kids(
+      d.update_due ? el('span.bl-st', { class: `bl-st bl-st--${d.update_due === 'overdue' ? 'decide' : 'open'}`, title: DUE[d.update_due] ?? '' }, el('span.bl-st__dot'), el('span', 'Update fällig')) : null,
+      d.holding === 'evicted' ? el('span.dk-tag', { title: 'Rohdaten ausgelagert – Metadaten und Stichprobe vorhanden, Daten auf Anfrage' }, 'ausgelagert') : null,
+      d.holding === 'reference' ? el('span.dk-tag', { title: 'Referenz – Rohdaten bleiben an ihrem Ort' }, 'Referenz') : null,
+      d.lifecycle === 'superseded' ? el('span.dk-tag.dk-tag--warn', { title: d.superseded_by ? `ersetzt durch dataset:${d.superseded_by}` : 'ersetzt' }, 'ersetzt') : null,
+      d.lifecycle === 'withdrawn' ? el('span.dk-tag.dk-tag--crit', 'zurückgezogen') : null,
+      arr(d.stale_inputs).length ? el('span.dk-tag.dk-tag--warn', { title: `Neuere Fassung von ${arr(d.stale_inputs).join(', ')}` }, 'Eingang neuer') : null,
+      d.dormant && !d.update_due ? el('span.dk-tag', { title: '90 Tage nicht genutzt' }, 'ruhend') : null,
+      d.status === 'new' ? el('span.dk-tag', 'wird beschrieben') : d.status === 'failed' ? el('span.dk-tag.dk-tag--crit', 'Beschreibung fehlgeschlagen') : null);
+    return parts.length ? parts : el('span.muted', 'aktuell');
+  }
+  function usedCell(d) {
+    const full = kids(d.slides_n ? `${fmt.int(d.slides_n)} ${d.slides_n === 1 ? 'Folie' : 'Folien'}` : null,
+      d.research_n ? `${fmt.int(d.research_n)} ${d.research_n === 1 ? 'Hypothese/Finding' : 'Hypothesen/Findings'}` : null,
+      d.used_by_n ? `${fmt.int(d.used_by_n)} abgeleitete Datensätze` : null);
+    const short = kids(d.slides_n ? `${fmt.int(d.slides_n)} ${d.slides_n === 1 ? 'Folie' : 'Folien'}` : null,
+      d.research_n ? `${fmt.int(d.research_n)} ${d.research_n === 1 ? 'Hypothese' : 'Hypothesen'}` : null,
+      d.used_by_n ? `${fmt.int(d.used_by_n)} abgeleitet` : null);
+    return short.length ? el('span', { title: full.join(' · ') }, short.join(' · ')) : el('span.muted', '–');
+  }
   function tableView(list) {
-    const ys = list.flatMap((d) => (d.period_from ? [d.period_from, d.period_to ?? d.period_from] : []));
-    const y0 = ys.length ? Math.min(...ys) : 2000;
-    const y1 = ys.length ? Math.max(...ys) : 2026;
-    const W = 140, H = 12;
-    const xs = (y) => (y1 === y0 ? W / 2 : ((y - y0) / (y1 - y0)) * (W - 4) + 2);
-    const bar = (d) => {
-      const s = svgEl('svg', { class: 'dk-tl', viewBox: `0 0 ${W} ${H}`, width: W, height: H, role: 'img', 'aria-label': periodText(d) ?? 'Zeitraum unbekannt' });
-      s.append(svgEl('line', { x1: 2, x2: W - 2, y1: H / 2, y2: H / 2, class: 'dk-tl__track' }));
-      if (d.period_from) {
-        const a = xs(d.period_from), b = xs(d.period_to ?? d.period_from);
-        s.append(svgEl('rect', { x: a, y: 2, width: Math.max(3, b - a), height: H - 4, rx: 2, class: 'dk-tl__bar' }));
-      }
-      return s;
-    };
     const th = (label, key, cls) => {
-      const on = st.sort === key;
-      const b = el('th', { scope: 'col', class: `${cls ?? ''} dk-th${on ? ' is-on' : ''}`.trim(), 'aria-sort': on ? (ASC.has(key) !== st.rev ? 'ascending' : 'descending') : null },
-        el('button.dk-th__b', { type: 'button' }, label, on ? el('span.dk-th__arrow', ASC.has(key) !== st.rev ? ' ↑' : ' ↓') : null));
-      b.firstChild.addEventListener('click', () => { if (st.sort === key) st.rev = !st.rev; else { st.sort = key; st.rev = false; } sort.value = st.sort; draw(); });
+      const on = key && st.sort === key;
+      const b = el('th', { scope: 'col', class: `${cls ?? ''} dk-th${on ? ' is-on' : ''}${key ? ' is-sortable' : ''}`.trim(),
+        'aria-sort': on ? (ASC.has(key) !== st.rev ? 'ascending' : 'descending') : null }, label, on ? el('span.bl-sortmark', ASC.has(key) !== st.rev ? ' ↑' : ' ↓') : null);
+      if (key) b.addEventListener('click', () => { if (st.sort === key) st.rev = !st.rev; else { st.sort = key; st.rev = false; } sort.value = st.sort; draw(); });
       return b;
     };
-    const tlHead = th('Zeitraum', 'period', 'dk-col-tl');
-    tlHead.append(el('span.dk-axis', el('span', String(y0)), el('span', String(y1))));
-    return el('div.card.dk-tablecard', el('div.table-wrap', el('table.table.table--compact.dk-table',
-      el('thead', el('tr', th('Titel', 'title'), th('Herausgeber', 'publisher', 'dk-col-pub'), tlHead,
-        th('Zeilen', 'rows', 'num'), th('Grösse', 'big', 'num'), th('Genutzt (30 Tage)', 'uses', 'num dk-col-use'), el('th', { scope: 'col' }, 'Status'))),
-      el('tbody', list.map((d) => {
-        const tr = el('tr.clickable', { tabindex: '0', class: `clickable${d.lifecycle && d.lifecycle !== 'active' ? ' is-faded' : ''}` },
-          el('td.dk-col-title', el('a', { href: `#daten?d=${d.slug}` }, d.title), el('div.small.muted', kids(d.ref, d.project).join(' · '))),
-          el('td.dk-col-pub.small', isText(d) ? (d.issuer ?? d.publisher_group ?? '–') : (d.publisher_group ?? '–')),
-          el('td.dk-col-tl', bar(d), el('div.small.muted', periodText(d) ?? '–')),
-          el('td.num', isText(d) ? el('span.small.muted', `${d.version} ${d.version === 1 ? 'Fassung' : 'Fassungen'}`) : d.rows != null ? compact(d.rows) : '–'), el('td.num', fmt.bytes(d.bytes)),
-          el('td.num.dk-col-use', d.uses_30d != null ? fmt.int(d.uses_30d) : '–'),
-          el('td.dk-col-st', el('span.dk-glyphs', glyphs(d))));
-        const go = (e) => { if (e.target.closest('a')) return; location.hash = `#daten?d=${d.slug}`; };
-        tr.addEventListener('click', go);
-        tr.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(e); });
+    return el('div.dk-twrap', el('table.bl-table.dk-dtable',
+      el('thead', el('tr', th('Ref', null, 'dk-c-ref'), th('Titel', 'title', 'dk-c-title'), th('Projekt', null, 'dk-c-proj'), th('Zeitraum', 'period', 'dk-c-per'),
+        th('Zustand', 'due', 'dk-c-state'), th('Verwendet in', 'uses', 'dk-c-used'))),
+      el('tbody', list.map((d, i) => {
+        const tr = el('tr', { class: `bl-row${d.id === st.pick ? ' is-sel' : ''}${d.lifecycle && d.lifecycle !== 'active' ? ' is-faded' : ''}`, data: { i: String(i) } },
+          el('td.dk-c-ref', d.ref),
+          el('td.dk-c-title', { title: [d.title, d.publisher].filter(Boolean).join('\n') }, el('span.bl-label', d.title),
+            d.visibility === 'internal' ? el('span.bl-int', 'intern') : null, d.publisher_group ? el('span.bl-sub', ` · ${d.publisher_group}`) : null),
+          el('td.dk-c-proj', { title: d.project ?? '' }, d.project ? projTitle(d.project) : el('span.muted', '–')),
+          el('td.dk-c-per', periodText(d) ?? el('span.muted', '–')),
+          el('td.dk-c-state', stateCell(d)),
+          el('td.dk-c-used', usedCell(d)));
+        tr.addEventListener('click', (e) => { if (e.target.closest('a')) return; st.cursor = i; pick(d.id); });
+        tr.addEventListener('dblclick', () => { location.hash = `#daten?d=${d.slug}`; });
         return tr;
-      })))));
+      }))));
   }
+
+  // ---- Inspector
+  let inspRun = 0;
+  function pick(id, focus = true) {
+    st.pick = id;
+    results.querySelectorAll('tr.bl-row').forEach((r) => r.classList.toggle('is-sel', st.shown[Number(r.dataset.i)]?.id === id));
+    results.querySelector('tr.bl-row.is-sel')?.scrollIntoView({ block: 'nearest' });
+    writeHash();
+    const me = ++inspRun;
+    inspBox.hidden = false; layout.classList.add('dk-layout--insp');
+    inspector.load(inspBox, id, ctx, { cat: st.cat, onClose: unpick, stale: () => me !== inspRun || !alive() })
+      .then((d) => { if (d && focus) inspBox.querySelector('.dk-insp__close')?.focus({ preventScroll: true }); });
+  }
+  function unpick() {
+    st.pick = null; inspRun++; inspBox.hidden = true; layout.classList.remove('dk-layout--insp');
+    results.querySelectorAll('tr.bl-row.is-sel').forEach((r) => r.classList.remove('is-sel'));
+    writeHash();
+  }
+  const onKey = (e) => {
+    if (!alive()) { document.removeEventListener('keydown', onKey); return; }
+    if (e.metaKey || e.ctrlKey || e.altKey || st.view !== 'table') return;
+    if (e.key === 'Escape' && !inspBox.hidden && !document.querySelector('dialog[open]') && !e.target.closest('input, textarea, select')) { e.preventDefault(); unpick(); return; }
+    if (e.target.closest('input, textarea, select, [contenteditable]') || document.querySelector('dialog[open], .ctx-menu')) return;
+    const list = st.shown;
+    if (!list.length) return;
+    if (e.key === 'j' || e.key === 'ArrowDown') { e.preventDefault(); st.cursor = Math.min(list.length - 1, st.cursor + 1); pick(list[st.cursor].id, false); }
+    else if (e.key === 'k' || e.key === 'ArrowUp') { e.preventDefault(); st.cursor = Math.max(0, st.cursor - 1); pick(list[st.cursor].id, false); }
+    else if (e.key === 'Enter' && st.cursor >= 0) { e.preventDefault(); location.hash = `#daten?d=${list[st.cursor].slug}`; }
+  };
+  document.addEventListener('keydown', onKey);
 
   load();
 }
@@ -319,7 +392,8 @@ export function render(root, ctx, alive) {
 // ---------------------------------------------------------------- Frage an den Bestand (lokales Modell)
 const ANSWER = { ja: ['Ja', 'ok'], teilweise: ['Teilweise', 'warn'], nein: ['Nein', 'outline'] };
 
-function askBox(alive) {
+function askBox(alive, model) {
+  const who = () => (model?.() ? `Das lokale Modell (${model()})` : 'Das lokale Modell');
   const input = el('input.input.ds-ask__q', { type: 'search', placeholder: 'z. B. Haben wir Jobpostings zum Marketing?', 'aria-label': 'Frage an den Bestand' });
   const go = el('button.btn.btn--primary', { type: 'submit' }, 'Fragen');
   const out = el('div.ds-ask__out', { 'aria-live': 'polite' });
@@ -331,7 +405,7 @@ function askBox(alive) {
     if (question.length < 3) { input.focus(); return; }
     const my = ++run;
     go.disabled = true;
-    put(out, el('p.small.muted.ds-ask__wait', el('span.ds-ask__spin', { 'aria-hidden': 'true' }), 'Gemma liest den Katalog … (etwa 1–2 Minuten)'));
+    put(out, el('p.small.muted.ds-ask__wait', el('span.ds-ask__spin', { 'aria-hidden': 'true' }), `${who()} liest den Katalog … (etwa 1–2 Minuten)`));
     try {
       const r = await api('/ask', { question });
       if (!alive() || my !== run) return;
@@ -341,9 +415,15 @@ function askBox(alive) {
     } finally { if (my === run) go.disabled = false; }
   });
   const det = el('details.card.dk-ask', { open: askOpen },
-    el('summary.dk-ask__sum', el('h3', el('em', 'Frage'), ' an den Bestand'), el('span.small.muted', 'Gemma 4, lokal auf der Spark – antwortet aus den Beschreibungen, nicht aus den Daten')),
+    el('summary.dk-ask__sum', el('h3', el('em', 'Frage'), ' an den Bestand'), el('span.small.muted.dk-ask__who', 'Lokales Sprachmodell – antwortet aus den Beschreibungen, nicht aus den Daten')),
     el('div.dk-ask__body', form, out, el('p.small.muted', 'Treffer vor der Verwendung im Datensatz prüfen.')));
-  det.addEventListener('toggle', () => { askOpen = det.open; if (det.open) input.focus(); });
+  det.addEventListener('toggle', () => {
+    askOpen = det.open;
+    if (model?.()) det.querySelector('.dk-ask__who').textContent = `Lokales Sprachmodell (${model()}) – antwortet aus den Beschreibungen, nicht aus den Daten`;
+    if (det.open) input.focus();
+  });
+  // ohne Sprachmodell (Verwaltung › Sprachmodell aus) keine Frage an den Bestand
+  fetch('/api/health', { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).then((h) => { if (h?.llm && h.llm.enabled === false) det.hidden = true; }).catch(() => {});
   return det;
 }
 

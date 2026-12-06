@@ -35,6 +35,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fundus import cloud_crypto as cc
+from fundus import pq_crypto as pq
 from fundus import firebase as fb
 
 # Public Firebase web API key of fundus-review (same as review-app/public/config.js; public by design – it only names the
@@ -43,7 +44,7 @@ API_KEY = os.environ.get("FUNDUS_CLOUD_API_KEY", "AIzaSyB-xNgMJxcCWYo1ogcL0sUvqK
 PROJECT = os.environ.get("FUNDUS_CLOUD_PROJECT", fb.PROJECT)
 BUCKET = os.environ.get("FUNDUS_CLOUD_BUCKET", fb.BUCKET)
 TTL_DAYS = 30
-MAX_BYTES = 500 * 1024 * 1024
+MAX_BYTES = 2 * 1024 * 1024 * 1024   # 2 GiB; same limit in review-app/storage.rules and firestore.rules (500 MB until 18 Nov 2026)
 MAX_RECIPIENTS = 20
 POLL_SECONDS = int(os.environ.get("FUNDUS_CLOUD_POLL_SECONDS", "180"))
 ID_TK = "https://identitytoolkit.googleapis.com/v1/accounts:"
@@ -114,7 +115,10 @@ CREATE TABLE IF NOT EXISTS contact (
   email TEXT PRIMARY KEY, uid TEXT NOT NULL, box_pk TEXT NOT NULL, sign_pk TEXT NOT NULL, fingerprint TEXT NOT NULL,
   first_seen TEXT NOT NULL, confirmed_at TEXT,
   new_box_pk TEXT, new_sign_pk TEXT, new_fingerprint TEXT, new_uid TEXT, key_changed_at TEXT,   -- directory shows other keys
-  note TEXT
+  note TEXT,
+  kem_pk TEXT, dsa_pk TEXT,              -- post-quantum keys (0.3.5), taken over when signed with the known Ed25519 key
+  fp_version INTEGER NOT NULL DEFAULT 1, -- which fingerprint was stored/compared: 1 classic, 2 over all four keys
+  new_fp_version INTEGER
 );
 CREATE TABLE IF NOT EXISTS package (
   id TEXT PRIMARY KEY, direction TEXT NOT NULL,          -- 'out' | 'in'
@@ -140,6 +144,11 @@ def _db(cdir: Path) -> sqlite3.Connection:
     con = sqlite3.connect(cdir / "cloud.sqlite", timeout=30)
     con.row_factory = sqlite3.Row
     con.executescript(SCHEMA)
+    cols = {r[1] for r in con.execute("PRAGMA table_info(contact)")}
+    for col, typ in (("kem_pk", "TEXT"), ("dsa_pk", "TEXT"), ("fp_version", "INTEGER NOT NULL DEFAULT 1"),
+                     ("new_fp_version", "INTEGER")):
+        if col not in cols:                       # cloud.sqlite created before 0.3.5
+            con.execute(f"ALTER TABLE contact ADD COLUMN {col} {typ}")
     return con
 
 
@@ -236,7 +245,38 @@ class Session:
             raise
         return fb.from_doc(d)
 
-    def put(self, path: str, data: dict, must_exist: bool | None = None, mask: list[str] | None = None) -> None:
+    def get_doc(self, path: str) -> tuple[dict | None, str | None]:
+        """(document, updateTime) – the updateTime is the precondition for a compare-and-set put."""
+        try:
+            d = http("GET", self._doc_url(path), headers=self._h())
+        except HttpError as e:
+            if e.code == 404:
+                return None, None
+            raise
+        return fb.from_doc(d), d.get("updateTime")
+
+    def list(self, path: str, page_size: int = 300) -> list[dict]:
+        """All documents of a (sub)collection, e.g. 'cloud_teams/<t>/items'."""
+        out, token = [], None
+        while True:
+            q = f"?pageSize={page_size}" + (f"&pageToken={urllib.parse.quote(token)}" if token else "")
+            r = http("GET", self._doc_url(path) + q, headers=self._h()) or {}
+            out += [fb.from_doc(d) for d in r.get("documents", [])]
+            token = r.get("nextPageToken")
+            if not token:
+                return out
+
+    def put(self, path: str, data: dict, must_exist: bool | None = None, mask: list[str] | None = None,
+            update_time: str | None = None) -> None:
+        """PATCH a document. update_time: only if the document still has this updateTime (compare-and-set; Firestore
+        answers FAILED_PRECONDITION otherwise)."""
+        if update_time:     # via :commit – the emulator misreads the PATCH query precondition; production accepts both
+            w = {"update": {"name": self._doc_url(path).split("/v1/", 1)[1], "fields": fb.fields(data)},
+                 "currentDocument": {"updateTime": update_time}}
+            if mask:
+                w["updateMask"] = {"fieldPaths": list(mask)}
+            http("POST", f"{FS}projects/{PROJECT}/databases/(default)/documents:commit", body={"writes": [w]}, headers=self._h())
+            return
         q = []
         if must_exist is not None:
             q.append(f"currentDocument.exists={'true' if must_exist else 'false'}")
@@ -346,23 +386,49 @@ def connect(cdir, email: str, password: str) -> dict:
             ident = cc.unwrap(rec["wrapped_pw"], wrap_key)
             if ident["box_pk"] != rec.get("box_pk") or ident["sign_pk"] != rec.get("sign_pk"):
                 raise CloudError("Kontodaten in der Cloud widersprüchlich (öffentliche Schlüssel passen nicht)")
+            if rec.get("wrapped_pq"):
+                ident = cc.add_pq(ident, pq.unwrap_pq(rec["wrapped_pq"], ident["box_sk"]))
+                if ident["kem_pk"] != rec.get("kem_pk") or ident["dsa_pk"] != rec.get("dsa_pk"):
+                    raise CloudError("Kontodaten in der Cloud widersprüchlich (quantensichere Schlüssel passen nicht)")
+            else:                                  # account from before 0.3.5: add the post-quantum keys once
+                ident = cc.add_pq(ident)
+                sess.put(f"cloud_users/{sess.uid}", _pq_record(ident, sess.uid),
+                         mask=["kem_pk", "dsa_pk", "pq_binding", "fingerprint_pq", "wrapped_pq"])
         else:
             ident = cc.new_identity()
             code = cc.new_recovery_code()
             sess.put(f"cloud_users/{sess.uid}", {
                 "email": email, "box_pk": ident["box_pk"], "sign_pk": ident["sign_pk"], "fingerprint": ident["fingerprint"],
                 "wrapped_pw": cc.wrap(ident, wrap_key), "wrapped_recovery": cc.wrap(ident, cc.recovery_key(code)),
-                "kdf": cc.KDF_VERSIONS[kdf_ver], "created": _ts(datetime.now(timezone.utc)), "app": "fundus"})
+                "kdf": cc.KDF_VERSIONS[kdf_ver], "created": _ts(datetime.now(timezone.utc)), "app": "fundus",
+                **_pq_record(ident, sess.uid)})
+        pqr = _pq_record(ident, sess.uid)
         sess.put(f"cloud_directory/{cc.email_hash(email)}", {
             "uid": sess.uid, "box_pk": ident["box_pk"], "sign_pk": ident["sign_pk"], "fingerprint": ident["fingerprint"],
+            **{k: pqr[k] for k in ("kem_pk", "dsa_pk", "pq_binding", "fingerprint_pq")},
             "updated": _ts(datetime.now(timezone.utc))})
         cc.write_private(cdir / "identity.json", {**ident, "email": email, "uid": sess.uid, "kdf": cc.KDF_VERSIONS[kdf_ver],
                                                   "connected_at": _now()})
         _meta(cdir, "last_error", "")
-    out = {"connected": True, "created": created, "email": email, "uid": sess.uid, "fingerprint": ident["fingerprint"]}
+    out = {"connected": True, "created": created, "email": email, "uid": sess.uid, **shown_fingerprints(ident)}
     if code:
         out["recovery_code"] = code
     return out
+
+
+def shown_fingerprints(ident: dict) -> dict:
+    """What people compare by phone: since 0.3.5 the fingerprint over all four keys; the classic one stays available for
+    contacts that compared it before (their contact row has fp_version 1)."""
+    if pq.has_pq(ident) and ident.get("fingerprint_pq"):
+        return {"fingerprint": ident["fingerprint_pq"], "fingerprint_classic": ident["fingerprint"], "post_quantum": True}
+    return {"fingerprint": ident["fingerprint"], "post_quantum": False}
+
+
+def _pq_record(ident: dict, uid: str) -> dict:
+    """Post-quantum fields of the account record: public keys, binding (signed with the classic Ed25519 key), the version-2
+    fingerprint and the PQ seeds wrapped under the X25519 secret key (recoverable exactly like the classic keys)."""
+    return {"kem_pk": ident["kem_pk"], "dsa_pk": ident["dsa_pk"], "pq_binding": pq.make_binding(ident, uid),
+            "fingerprint_pq": ident["fingerprint_pq"], "wrapped_pq": pq.wrap_pq(ident)}
 
 
 def disconnect(cdir) -> dict:
@@ -381,7 +447,9 @@ def status(cdir) -> dict:
     connected = bool(ident and sess and ident.get("uid") == sess.uid)
     out = {"connected": connected, "project": PROJECT}
     if connected:
-        out.update({k: ident.get(k) for k in ("email", "uid", "fingerprint", "connected_at")})
+        out.update({k: ident.get(k) for k in ("email", "uid", "connected_at")})
+        out.update(shown_fingerprints(ident))
+        out["post_quantum"] = pq.has_pq(ident)
     if (cdir / "cloud.sqlite").exists():
         with _db(cdir) as con:
             out["contacts"] = con.execute("SELECT COUNT(*) FROM contact").fetchone()[0]
@@ -399,7 +467,8 @@ def _contact_row(r) -> dict:
     d = dict(r)
     d["confirmed"] = bool(d.get("confirmed_at"))
     d["key_changed"] = bool(d.get("key_changed_at"))
-    for k in ("box_pk", "sign_pk", "new_box_pk", "new_sign_pk", "new_uid"):
+    d["post_quantum"] = bool(d.get("kem_pk") and d.get("dsa_pk"))
+    for k in ("box_pk", "sign_pk", "new_box_pk", "new_sign_pk", "new_uid", "kem_pk", "dsa_pk", "new_fp_version"):
         d.pop(k, None)
     return d
 
@@ -428,7 +497,8 @@ def set_contact(cdir, email: str, action: str) -> dict:
                 raise ValueError("kein geänderter Schlüssel")
             con.execute("UPDATE contact SET box_pk = new_box_pk, sign_pk = new_sign_pk, fingerprint = new_fingerprint, "
                         "uid = new_uid, new_box_pk = NULL, new_sign_pk = NULL, new_fingerprint = NULL, new_uid = NULL, "
-                        "key_changed_at = NULL, "
+                        "key_changed_at = NULL, kem_pk = NULL, dsa_pk = NULL, "
+                        "fp_version = COALESCE(new_fp_version, 1), new_fp_version = NULL, "
                         "confirmed_at = NULL, note = ? WHERE email = ?", (f"neuer Schlüssel angenommen {_now()}", email))
             con.execute("UPDATE package SET state = 'pending', error = NULL WHERE direction = 'in' AND peer = ? AND state = 'held_key'",
                         (email,))
@@ -446,6 +516,15 @@ def _directory(sess: Session, email: str) -> dict | None:
         return None
     if cc.fingerprint(d["box_pk"], d["sign_pk"]) != d.get("fingerprint"):
         raise CloudError(f"Adressbuch-Eintrag von {email} ist inkonsistent")
+    if d.get("kem_pk") or d.get("dsa_pk") or d.get("pq_binding"):
+        try:
+            pq.verify_binding(d["uid"], d)
+        except cc.CryptoError as e:
+            raise CloudError(f"Adressbuch-Eintrag von {email}: quantensichere Schlüssel nicht gültig signiert ({e})") from None
+        if pq.fingerprint2(d["box_pk"], d["sign_pk"], d["kem_pk"], d["dsa_pk"]) != d.get("fingerprint_pq"):
+            raise CloudError(f"Adressbuch-Eintrag von {email} ist inkonsistent (Fingerabdruck v2)")
+    else:
+        d = {k: v for k, v in d.items() if k not in ("kem_pk", "dsa_pk", "fingerprint_pq")}
     return d
 
 
@@ -455,15 +534,25 @@ def _trust(cdir: Path, email: str, d: dict) -> dict:
     with _db(cdir) as con:
         row = con.execute("SELECT * FROM contact WHERE email = ?", (email,)).fetchone()
         if not row:
-            con.execute("INSERT INTO contact(email, uid, box_pk, sign_pk, fingerprint, first_seen) VALUES (?, ?, ?, ?, ?, ?)",
-                        (email, d["uid"], d["box_pk"], d["sign_pk"], d["fingerprint"], _now()))
+            v2 = pq.has_pq(d)       # new contacts compare the fingerprint over all four keys
+            con.execute("INSERT INTO contact(email, uid, box_pk, sign_pk, fingerprint, first_seen, kem_pk, dsa_pk, fp_version) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (email, d["uid"], d["box_pk"], d["sign_pk"], d["fingerprint_pq"] if v2 else d["fingerprint"], _now(),
+                         d.get("kem_pk"), d.get("dsa_pk"), 2 if v2 else 1))
         elif (row["box_pk"], row["sign_pk"], row["uid"]) != (d["box_pk"], d["sign_pk"], d["uid"]):
             if (row["new_sign_pk"], row["new_box_pk"], row["new_uid"]) != (d["sign_pk"], d["box_pk"], d["uid"]):
-                con.execute("UPDATE contact SET new_box_pk = ?, new_sign_pk = ?, new_fingerprint = ?, new_uid = ?, key_changed_at = ? "
-                            "WHERE email = ?", (d["box_pk"], d["sign_pk"], d["fingerprint"], d["uid"], _now(), email))
-        elif row["key_changed_at"]:
-            con.execute("UPDATE contact SET new_box_pk = NULL, new_sign_pk = NULL, new_fingerprint = NULL, new_uid = NULL, "
-                        "key_changed_at = NULL WHERE email = ?", (email,))
+                con.execute("UPDATE contact SET new_box_pk = ?, new_sign_pk = ?, new_fingerprint = ?, new_uid = ?, key_changed_at = ?, "
+                            "new_fp_version = ? WHERE email = ?",
+                            (d["box_pk"], d["sign_pk"], d["fingerprint_pq"] if pq.has_pq(d) else d["fingerprint"],
+                             d["uid"], _now(), 2 if pq.has_pq(d) else 1, email))
+        else:
+            if row["key_changed_at"]:
+                con.execute("UPDATE contact SET new_box_pk = NULL, new_sign_pk = NULL, new_fingerprint = NULL, new_uid = NULL, "
+                            "key_changed_at = NULL, new_fp_version = NULL WHERE email = ?", (email,))
+            # classic keys unchanged: post-quantum keys signed by this (known) Ed25519 key are taken over without a new
+            # comparison (_directory verified the binding). A contact that once had PQ keys never silently loses them.
+            if pq.has_pq(d) and (row["kem_pk"], row["dsa_pk"]) != (d["kem_pk"], d["dsa_pk"]):
+                con.execute("UPDATE contact SET kem_pk = ?, dsa_pk = ? WHERE email = ?", (d["kem_pk"], d["dsa_pk"], email))
         return dict(con.execute("SELECT * FROM contact WHERE email = ?", (email,)).fetchone())
 
 
@@ -479,7 +568,7 @@ def lookup(cdir, emails: list[str]) -> dict:
             out.append({"email": raw, "registered": False, "error": str(e)})
             continue
         if email == ident["email"]:
-            out.append({"email": email, "registered": True, "self": True, "fingerprint": ident["fingerprint"]})
+            out.append({"email": email, "registered": True, "self": True, **shown_fingerprints(ident)})
             continue
         d = _directory(sess, email)
         if not d:
@@ -489,6 +578,15 @@ def lookup(cdir, emails: list[str]) -> dict:
         out.append({"email": email, "registered": True, "fingerprint": c["fingerprint"], "confirmed": bool(c["confirmed_at"]),
                     "key_changed": bool(c["key_changed_at"]), "new_fingerprint": c["new_fingerprint"], "first_seen": c["first_seen"]})
     return {"recipients": out}
+
+
+def contact_pub(c) -> dict:
+    """Public keys of a contact row for encryption/verification: {uid, box_pk, sign_pk[, kem_pk, dsa_pk]}."""
+    c = dict(c)
+    out = {"uid": c["uid"], "box_pk": c["box_pk"], "sign_pk": c["sign_pk"]}
+    if c.get("kem_pk") and c.get("dsa_pk"):
+        out.update(kem_pk=c["kem_pk"], dsa_pk=c["dsa_pk"])
+    return out
 
 
 # ---------------------------------------------------------------- send
@@ -505,24 +603,13 @@ def check_share(store, refs: list[str]) -> dict:
     return {"refs": refs, "internal": rep.get("internal", []), "internal_count": rep.get("count", len(rep.get("internal", [])))}
 
 
-def share(store, refs: list[str], recipients: list[str], confirm_internal: bool = False, actor: str = "portal",
-          progress=None) -> dict:
-    """Export the slides, encrypt for every recipient, upload, record the send. Internal slides need confirm_internal=True
-    (otherwise returns needs_confirmation with the report). progress(phase, done, total)."""
-    cdir = cloud_dir(store)
-    sess, ident = _require(cdir)
-    say = progress or (lambda *a: None)
-    if not refs:
-        raise ValueError("refs fehlen (project:<p>, set:<p>/<set>, exhibit:<id>)")
+def _recipients(cdir: Path, sess: "Session", ident: dict, recipients) -> dict:
+    """{email: contact row} for every recipient – each must have an account and an unchanged key."""
     emails = list(dict.fromkeys(cc.norm_email(e) for e in recipients or []))
     if not emails:
         raise ValueError("Empfänger fehlen")
     if len(emails) > MAX_RECIPIENTS:
         raise ValueError(f"höchstens {MAX_RECIPIENTS} Empfänger je Paket")
-    say("check", 0, 0)
-    rep = check_share(store, refs)
-    if rep["internal_count"] and not confirm_internal:
-        return {"needs_confirmation": True, **rep}
     to = {}
     for email in emails:
         if email == ident["email"]:
@@ -536,6 +623,68 @@ def share(store, refs: list[str], recipients: list[str], confirm_internal: bool 
                                   f"(früher: {c['fingerprint']}; jetzt: {c['new_fingerprint']}). Erst telefonisch prüfen und "
                                   "unter Verwaltung annehmen.")
         to[email] = c
+    return to
+
+
+def _encrypt_upload(cdir: Path, sess: "Session", ident: dict, to: dict, pid: str, tmp: Path, plain: Path, title, count: int,
+                    say, kind: str | None = None) -> dict:
+    """Encrypt the plain package for every recipient, put the mailbox entry and upload it. Returns package facts."""
+    if plain.stat().st_size > MAX_BYTES:
+        raise ValueError(f"Paket zu gross ({plain.stat().st_size // 1_000_000} MB, höchstens {MAX_BYTES // 1_000_000} MB)")
+    emails = list(to)
+    created = datetime.now(timezone.utc).replace(microsecond=0)
+    header = {"package_id": pid, "sender_uid": sess.uid, "sender_email": ident["email"], "created": created.isoformat(),
+              "title": title, "slides": count, **({"kind": kind} if kind else {})}
+    enc = cc.encrypt_file(plain, tmp / "package.bin", header, ident, {c["uid"]: contact_pub(c) for c in to.values()},
+                          progress=lambda d, t: say("encrypt", d, t))
+    size = (tmp / "package.bin").stat().st_size
+    path = f"cloud_packages/{pid}.bin"
+    _log(cdir, pid, "out", json.dumps(emails), "uploading", created=_now(), size=size, title=title, slides=count)
+    sess.put(f"cloud_packages/{pid}", {
+        "from_uid": sess.uid, "from_email": ident["email"], "to_uids": [c["uid"] for c in to.values()],
+        "created": created, "expires": created + timedelta(days=TTL_DAYS), "size": size, "path": path,
+        "sealed": enc["sealed"], "ready": False, "picked_up": {}}, must_exist=False)
+    say("upload", 0, size)
+    try:
+        sess.upload(path, tmp / "package.bin", progress=lambda d, t: say("upload", d, t))
+        sess.put(f"cloud_packages/{pid}", {"ready": True}, mask=["ready"])
+    except Exception:
+        try:
+            sess.delete(f"cloud_packages/{pid}")
+        except CloudError:
+            pass
+        raise
+    return {"package_id": pid, "size": size, "sha256": enc["header"]["sha256"],
+            "expires": (created + timedelta(days=TTL_DAYS)).isoformat(),
+            "recipients": [{"email": e, "fingerprint": c["fingerprint"], "confirmed": bool(c["confirmed_at"])} for e, c in to.items()]}
+
+
+def _failed(cdir: Path, pid: str, e: Exception) -> None:
+    with _db(cdir) as con:
+        if con.execute("SELECT 1 FROM package WHERE id = ?", (pid,)).fetchone():
+            con.execute("UPDATE package SET state = 'failed', error = ?, updated = ? WHERE id = ?", (str(e)[:500], _now(), pid))
+
+
+def share(store, refs: list[str], recipients: list[str], confirm_internal: bool = False, actor: str = "portal",
+          progress=None) -> dict:
+    """Export the slides, encrypt for every recipient, upload, record the send. Internal slides need confirm_internal=True
+    (otherwise returns needs_confirmation with the report). progress(phase, done, total)."""
+    cdir = cloud_dir(store)
+    sess, ident = _require(cdir)
+    say = progress or (lambda *a: None)
+    if not refs:
+        raise ValueError("refs fehlen (project:<p>, set:<p>/<set>, exhibit:<id>)")
+    given = list(dict.fromkeys(cc.norm_email(e) for e in recipients or []))
+    if not given:
+        raise ValueError("Empfänger fehlen")
+    if len(given) > MAX_RECIPIENTS:
+        raise ValueError(f"höchstens {MAX_RECIPIENTS} Empfänger je Paket")
+    say("check", 0, 0)
+    rep = check_share(store, refs)
+    if rep["internal_count"] and not confirm_internal:
+        return {"needs_confirmation": True, **rep}
+    to = _recipients(cdir, sess, ident, recipients)
+    emails = list(to)
     pid = secrets.token_urlsafe(16)
     tmp = cdir / "tmp" / pid
     tmp.mkdir(parents=True, exist_ok=True)
@@ -543,45 +692,37 @@ def share(store, refs: list[str], recipients: list[str], confirm_internal: bool 
         say("export", 0, 0)
         res = _package().export(store, refs, str(tmp / "package.zip"), actor=actor)
         plain = Path(res.get("path") or tmp / "package.zip")
-        if plain.stat().st_size > MAX_BYTES:
-            raise ValueError(f"Paket zu gross ({plain.stat().st_size // 1_000_000} MB, höchstens {MAX_BYTES // 1_000_000} MB)")
         manifest = res.get("manifest") or {}
-        created = datetime.now(timezone.utc).replace(microsecond=0)
-        header = {"package_id": pid, "sender_uid": sess.uid, "sender_email": ident["email"], "created": created.isoformat(),
-                  "title": manifest.get("title"), "slides": manifest.get("slides") if isinstance(manifest.get("slides"), int)
-                  else len(manifest.get("slides") or [])}
-        enc = cc.encrypt_file(plain, tmp / "package.bin", header, ident, {c["uid"]: c["box_pk"] for c in to.values()},
-                              progress=lambda d, t: say("encrypt", d, t))
-        size = (tmp / "package.bin").stat().st_size
-        path = f"cloud_packages/{pid}.bin"
-        _log(cdir, pid, "out", json.dumps(emails), "uploading", created=_now(), size=size, title=header["title"],
-             slides=header["slides"])
-        sess.put(f"cloud_packages/{pid}", {
-            "from_uid": sess.uid, "from_email": ident["email"], "to_uids": [c["uid"] for c in to.values()],
-            "created": created, "expires": created + timedelta(days=TTL_DAYS), "size": size, "path": path,
-            "sealed": enc["sealed"], "ready": False, "picked_up": {}}, must_exist=False)
-        say("upload", 0, size)
-        try:
-            sess.upload(path, tmp / "package.bin", progress=lambda d, t: say("upload", d, t))
-            sess.put(f"cloud_packages/{pid}", {"ready": True}, mask=["ready"])
-        except Exception:
-            try:
-                sess.delete(f"cloud_packages/{pid}")
-            except CloudError:
-                pass
-            raise
+        count = manifest.get("slides") if isinstance(manifest.get("slides"), int) else len(manifest.get("slides") or [])
+        out = _encrypt_upload(cdir, sess, ident, to, pid, tmp, plain, manifest.get("title"), count, say)
         say("record", 0, 0)
         sent_id = _package().record_sent(store, manifest, emails, transport="cloud")
         _log(cdir, pid, "out", json.dumps(emails), "sent", sent_id=sent_id)
-        say("done", size, size)
-        return {"package_id": pid, "recipients": [{"email": e, "fingerprint": c["fingerprint"], "confirmed": bool(c["confirmed_at"])}
-                                                  for e, c in to.items()],
-                "size": size, "sha256": enc["header"]["sha256"], "expires": (created + timedelta(days=TTL_DAYS)).isoformat(),
-                "sent_id": sent_id, "internal_count": rep["internal_count"], "title": header["title"], "slides": header["slides"]}
+        say("done", out["size"], out["size"])
+        return {**out, "sent_id": sent_id, "internal_count": rep["internal_count"], "title": manifest.get("title"), "slides": count}
     except Exception as e:
-        with _db(cdir) as con:
-            if con.execute("SELECT 1 FROM package WHERE id = ?", (pid,)).fetchone():
-                con.execute("UPDATE package SET state = 'failed', error = ?, updated = ? WHERE id = ?", (str(e)[:500], _now(), pid))
+        _failed(cdir, pid, e)
+        raise
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def send_file(store, plain, recipients: list[str], title: str | None, count: int, kind: str, progress=None) -> dict:
+    """Send an already built plain package file (e.g. a media folder package, fundus.media_share) end-to-end encrypted to
+    the recipients. kind goes into the signed header, so the recipient knows which importer takes it."""
+    cdir = cloud_dir(store)
+    sess, ident = _require(cdir)
+    say = progress or (lambda *a: None)
+    to = _recipients(cdir, sess, ident, recipients)
+    pid = secrets.token_urlsafe(16)
+    tmp = cdir / "tmp" / pid
+    tmp.mkdir(parents=True, exist_ok=True)
+    try:
+        out = _encrypt_upload(cdir, sess, ident, to, pid, tmp, Path(plain), title, count, say, kind=kind)
+        _log(cdir, pid, "out", json.dumps(list(to)), "sent")
+        return out
+    except Exception as e:
+        _failed(cdir, pid, e)
         raise
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -612,11 +753,15 @@ def _receive_one(store, cdir: Path, sess: Session, ident: dict, d: dict) -> dict
     tmp.mkdir(parents=True, exist_ok=True)
     try:
         sess.download(d["path"], tmp / "package.bin")
-        hdr = cc.decrypt_file(tmp / "package.bin", tmp / "package.zip", ident, sealed, c["sign_pk"])
+        hdr = cc.decrypt_file(tmp / "package.bin", tmp / "package.zip", ident, sealed, contact_pub(c))
         if hdr.get("package_id") != pid or hdr.get("sender_uid") != d.get("from_uid") or sess.uid not in hdr.get("recipients", []) \
                 or cc.norm_email(hdr.get("sender_email") or "") != sender:
             raise cc.CryptoError("Paketkopf passt nicht zum Postfach-Eintrag")
-        r = _package().receive(store, str(tmp / "package.zip"), sender=sender, sender_fingerprint=c["fingerprint"])
+        if hdr.get("kind") == "media":         # a media folder package (fundus.media_share), not slides
+            from fundus import media_share
+            r = media_share.receive(store, str(tmp / "package.zip"), sender=sender, sender_fingerprint=c["fingerprint"])
+        else:
+            r = _package().receive(store, str(tmp / "package.zip"), sender=sender, sender_fingerprint=c["fingerprint"])
         sess.put(f"cloud_packages/{pid}", {"picked_up": {sess.uid: datetime.now(timezone.utc).replace(microsecond=0)}},
                  mask=[f"picked_up.`{sess.uid}`"])
         confirmed = bool(c["confirmed_at"])

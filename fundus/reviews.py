@@ -38,6 +38,8 @@ OUTCOME_WORDS = {"eingearbeitet": "incorporated", "beantwortet": "answered", "zu
                  "entscheidung": "decision", "done": "incorporated", "fixed": "incorporated"}
 OPEN = ("open", "in_progress")
 CLAIM_HOURS = 2
+STALE_DAYS = 14         # open points (open, in progress, waiting for Falk's decision) older than this are flagged 'stale'
+AS_PROPOSED = ("as_proposed", "wie vorgeschlagen", "wie_vorgeschlagen", "as proposed")
 EXPIRES_DAYS = 30
 NOTE_MIN = 5
 TEXT_MAX = 4000
@@ -511,9 +513,12 @@ def _target_info(store: Store, kind: str | None, tid: str | None) -> dict | None
         return None
     from fundus import query as q
     if kind == "document":
-        r = store.db.execute("SELECT d.id, d.title, d.url, d.published, p.name AS publisher FROM document d "
+        r = store.db.execute("SELECT d.*, p.name AS publisher FROM document d "
                              "LEFT JOIN publisher p ON p.id = d.publisher_id WHERE d.id = ?", (int(tid),)).fetchone()
-        return {"kind": "document", "id": int(tid), **({k: r[k] for k in ("title", "url", "published", "publisher")} if r else {})}
+        info = {"kind": "document", "id": int(tid), **({k: r[k] for k in ("title", "url", "published", "publisher")} if r else {})}
+        if r:   # bibliographic fields only when known (Zotero sources, 20 Nov 2026)
+            info.update({k: r[k] for k in ("authors", "journal", "doi", "zotero_key") if k in r.keys() and r[k]})
+        return info
     if kind == "number":
         r = store.db.execute("SELECT id, number, claim FROM exhibit_number WHERE id = ?", (int(tid),)).fetchone()
         return {"kind": "number", "id": int(tid), **({"label": f"{r['number']} – {r['claim'] or ''}".strip(" –")} if r else {})}
@@ -529,6 +534,9 @@ def _fb_dict(store: Store, r, names: dict) -> dict:
          "source": r["source"], "author": names.get(r["reviewer_id"], "Falk (Portal)") if r["reviewer_id"] else "Falk (Portal)",
          "kind": r["kind"], "severity": r["severity"], "weight": r["weight"] or "error", "verdict": r["verdict"], "text": r["text"], "note": r["note"],
          "status": r["status"], "created_at": r["created_at"]}
+    d["age_days"] = age_days(r["created_at"])
+    if r["status"] in OPEN + ("decision",) and d["age_days"] is not None and d["age_days"] > STALE_DAYS:
+        d["stale"] = True
     if r["target_kind"]:
         d["target"] = _target_info(store, r["target_kind"], r["target_id"])
     if r["shape"]:
@@ -541,6 +549,17 @@ def _fb_dict(store: Store, r, names: dict) -> dict:
         d.update(resolution=r["resolution"], resolved_version=r["resolved_version"], resolved_by=r["resolved_by"],
                  resolved_at=r["resolved_at"])
     return {k: v for k, v in d.items() if v is not None}
+
+
+def age_days(ts: str | None, now: datetime | None = None) -> int | None:
+    """Whole days since a stored UTC timestamp ('YYYY-MM-DD HH:MM:SS')."""
+    if not ts:
+        return None
+    try:
+        t = datetime.strptime(ts[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+    return max(0, ((now or datetime.now(timezone.utc)) - t).days)
 
 
 def _names(store: Store) -> dict:
@@ -602,7 +621,7 @@ def inbox(store: Store, project=None, set_ref=None, review=None, exhibit=None, s
         mine = [r["id"] for r in rows if (r["weight"] or "error") == "error" and (r["status"] == "open" or (r["status"] == "in_progress" and
                                                                     (r["claimed_by"] == by or _stale(r["claimed_at"]))))]
         if mine:
-            with store.batch("mcp"):
+            with store.batch(store.actor if str(store.actor).startswith("mcp") else "mcp"):
                 store.db.execute(f"UPDATE feedback SET status = 'in_progress', claimed_by = ?, claimed_at = ? "
                                  f"WHERE id IN ({','.join('?' * len(mine))})", [by, now, *mine])
             rows = _rows(store, project, set_ref, review, exhibit, status, limit)
@@ -644,7 +663,8 @@ def inbox(store: Store, project=None, set_ref=None, review=None, exhibit=None, s
         s["suggestions"] = sum(1 for d in s["items"] if d["status"] in OPEN and d.get("weight") == "suggestion")
     out = sorted(slides.values(), key=lambda s: (s.get("position") or 10**6, -s["open"], s["exhibit"]))
     total = sum(len(s["items"]) for s in out)
-    res = {"status": status, "slides": out, "items": total}
+    res = {"status": status, "slides": out, "items": total,
+           "stale": sum(1 for s in out for d in s["items"] if d.get("stale")), "stale_days": STALE_DAYS}
     if status == "open" and total:
         res["how"] = ("Points have a weight: 'error' (wrong or unsourced number, wrong or missing source, factual error, broken "
                       "calculation, contradiction) must be processed – it holds the slide's stage. 'suggestion' (wording, layout, "
@@ -663,6 +683,8 @@ def resolve(store: Store, ids, outcome: str, note: str, version: int | None = No
             actor: str = "mcp") -> dict:
     """Close feedback points with a comment. incorporated: the slide has a newer version than the reviewed one (default:
     its current version; `version` to name it); answered / rejected: the reason; decision: the question for Falk."""
+    if str(outcome).strip().lower() in AS_PROPOSED:
+        return resolve_as_proposed(store, ids, note=note, version=version, by=by, actor=actor)
     outcome = OUTCOME_WORDS.get(str(outcome).strip().lower(), str(outcome).strip().lower())
     if outcome not in OUTCOMES:
         raise ValueError(f"outcome must be one of {', '.join(OUTCOMES)} (eingearbeitet, beantwortet, zurückgewiesen, entscheiden)")
@@ -699,6 +721,77 @@ def resolve(store: Store, ids, outcome: str, note: str, version: int | None = No
             "versions": sorted({rv for _, rv in plan if rv is not None})}
 
 
+def _short(t, n: int) -> str:
+    """One line, cut to n characters (with …)."""
+    t = " ".join(str(t or "").split())
+    return t if len(t) <= n else t[:n - 1].rstrip() + "…"
+
+
+def _proposal(r) -> str:
+    """What a point proposes, in a few words (its text, plus a note such as a better link)."""
+    t = _short(r["text"] or "", 300)
+    if r["note"]:
+        t = f"{t} – {_short(r['note'], 200)}" if t else _short(r["note"], 200)
+    return t or "Vorschlag des Prüfers"
+
+
+def resolve_as_proposed(store: Store, ids, note: str | None = None, version: int | None = None, by: str | None = None,
+                        actor: str = "mcp") -> dict:
+    """A session closes several points it worked in exactly as the reviewer proposed: each becomes 'incorporated' with the
+    note 'wie vorgeschlagen umgesetzt: <proposal>' (plus `note`). Like 'incorporated', each slide needs a newer version
+    than the reviewed one; points without one are reported under 'skipped' (render first) instead of failing the batch."""
+    ids = [fid(i) for i in ([ids] if isinstance(ids, (str, int)) else ids or [])]
+    if not ids:
+        raise ValueError("give the feedback ids (F-118)")
+    rows = store.db.execute(f"SELECT f.*, e.current_version FROM feedback f JOIN exhibit e ON e.id = f.exhibit_id "
+                            f"WHERE f.id IN ({','.join('?' * len(ids))})", ids).fetchall()
+    missing = set(ids) - {r["id"] for r in rows}
+    if missing:
+        raise LookupError(f"feedback {', '.join(f'F-{i}' for i in sorted(missing))} not found")
+    done, skipped = [], []
+    for r in rows:
+        if r["status"] not in OPEN:
+            skipped.append({"id": f"F-{r['id']}", "why": f"status {r['status']}"})
+            continue
+        rv = int(version) if version is not None else r["current_version"]
+        if rv <= r["version"]:
+            skipped.append({"id": f"F-{r['id']}", "why": f"no newer version than the reviewed v{r['version']} – render first"})
+            continue
+        text = "wie vorgeschlagen umgesetzt: " + _proposal(r) + (f" ({_short(note, 300)})" if (note or "").strip() else "")
+        resolve(store, [r["id"]], "incorporated", text, version=rv, by=by, actor=actor)
+        done.append(f"F-{r['id']}")
+    return {"resolved": done, "outcome": "incorporated", "as_proposed": True, "skipped": skipped}
+
+
+def accept_as_proposed(store: Store, ids, note: str | None = None, actor: str = "portal") -> dict:
+    """Falk's bulk action in the portal inbox ('wie vorgeschlagen'): he agrees with what was proposed and a session should
+    carry it out. A point waiting for his decision goes back to open with the instruction 'Wie vorgeschlagen umsetzen: <the
+    session's proposal>'; an open point gets that instruction (and loses a stale claim). Closed points are skipped."""
+    ids = [fid(i) for i in ([ids] if isinstance(ids, (str, int)) else ids or [])]
+    if not ids:
+        raise ValueError("give the feedback ids (F-118)")
+    rows = store.db.execute(f"SELECT * FROM feedback WHERE id IN ({','.join('?' * len(ids))})", ids).fetchall()
+    missing = set(ids) - {r["id"] for r in rows}
+    if missing:
+        raise LookupError(f"feedback {', '.join(f'F-{i}' for i in sorted(missing))} not found")
+    accepted, skipped = [], []
+    extra = f" – {_short(note, 500)}" if (note or "").strip() else ""
+    with store.batch(actor):
+        for r in rows:
+            if r["status"] == "decision":
+                instr = "Wie vorgeschlagen umsetzen: " + _short(r["resolution"] or _proposal(r), 600) + extra
+            elif r["status"] in OPEN:
+                instr = "Wie vorgeschlagen umsetzen: " + _proposal(r) + extra
+            else:
+                skipped.append({"id": f"F-{r['id']}", "why": f"status {r['status']}"})
+                continue
+            store.db.execute("UPDATE feedback SET status = 'open', claimed_by = NULL, claimed_at = NULL, instruction = ? "
+                             "WHERE id = ?", (instr, r["id"]))
+            store.log("exhibit", r["exhibit_id"], "feedback_accept", {"feedback": r["id"], "instruction": instr})
+            accepted.append(f"F-{r['id']}")
+    return {"accepted": accepted, "skipped": skipped}
+
+
 def reopen(store: Store, ref, instruction: str | None = None, actor: str = "portal") -> dict:
     """Falk reopens a point (e.g. after deciding): back to open, with his instruction for the next session."""
     i = fid(ref)
@@ -729,7 +822,8 @@ _PAGE = re.compile(r"(?:\[?Seite|\bS\.|\bp\.|\bpp?\.|\bpage)\s*(\d{1,4})", re.I)
 
 
 def deep_link(url: str | None, quote: str | None = None, page_hint: str | None = None) -> str | None:
-    """Link to the place in the source: a PDF page (#page=N from 'S. 14', 'p. 14', '[Seite 14]') or, for web pages, a text
+    """Link to the place in the source: a PDF page (#page=N from 'S. 14', 'p. 14', '[Seite 14]'), a video timestamp
+    ('bei 03:15' on YouTube/Vimeo) or, for web pages, a text
     fragment (#:~:text=…, highlighted by Chrome, Edge and Safari) from the quoted sentence."""
     if not url:
         return None
@@ -739,6 +833,10 @@ def deep_link(url: str | None, quote: str | None = None, page_hint: str | None =
         m = _PAGE.search(hint or "")
         if m and is_pdf:
             return f"{base}#page={m.group(1)}"
+    t = re.search(r"\b(?:(\d{1,2}):)?(\d{1,2}):(\d{2})\b", page_hint or "")
+    if t and re.search(r"(youtube\.com|youtu\.be|vimeo\.com)/", base):   # timestamp in a video: start there
+        sec = int(t.group(1) or 0) * 3600 + int(t.group(2)) * 60 + int(t.group(3))
+        return f"{base}#t={sec}s" if "vimeo" in base else f"{url.split('#')[0]}{'&' if '?' in base else '?'}t={sec}"
     if quote and not is_pdf:
         q = re.sub(r"\[[^\]]*\]|[\"“”„«»]|\.\.\.|…", " ", quote)
         q = re.split(r"(?<=[!?])\s|(?<=[a-z]{3}\.)\s", " ".join(q.split()))[0]   # first sentence, not at 'Mrd.' / 'S.'
@@ -764,7 +862,7 @@ def slide_evidence(store: Store, exhibit) -> dict:
     link check – what reviewers check, and what the portal shows next to the slide."""
     from fundus import query as q
     e = ex._resolve(store, exhibit, include_internal=True)
-    links = store.db.execute("SELECT target_kind, target_id, role, source FROM exhibit_link WHERE exhibit_id = ? AND role IN ('source','data') "
+    links = store.db.execute("SELECT target_kind, target_id, role, source, evidence FROM exhibit_link WHERE exhibit_id = ? AND role IN ('source','data') "
                              "ORDER BY role DESC, target_kind, target_id", (e["id"],)).fetchall()
     sources, data, seen_docs, datasets_used = [], [], set(), []
     lc = {r["url"]: r for r in store.db.execute("SELECT * FROM link_check")}
@@ -776,10 +874,11 @@ def slide_evidence(store: Store, exhibit) -> dict:
             info = _target_info(store, "document", l["target_id"])
             chk = lc.get(info.get("url"))
             evid = _best_evidence(store, "document", l["target_id"])
+            loc = ex.link_locator(l["evidence"])          # page or timestamp the slide cites (zrag cite: locator)
             sources.append({**info, "manual": l["source"] == "manual", "verification": verification(store, "document", l["target_id"], e["id"]),
                             "link": {"ok": bool(chk["ok"]), "status": chk["status"], "checked_at": chk["checked_at"],
-                                     "error": chk["error"]} if chk else None,
-                            "evidence": evid, "deep_url": deep_link(info.get("url"), (evid or {}).get("quote"))})
+                                     "error": chk["error"]} if chk else None, "locator": loc,
+                            "evidence": evid, "deep_url": deep_link(info.get("url"), (evid or {}).get("quote"), loc)})
         elif l["target_kind"] == "dataset":
             r = store.db.execute("SELECT * FROM dataset WHERE id = ?", (int(l["target_id"]),)).fetchone()
             if r is not None:
@@ -917,10 +1016,14 @@ def open_counts(store: Store, project: str | None = None) -> dict:
     rows = store.db.execute("SELECT f.exhibit_id, e.project, e.set_id, "
                             "sum(f.status IN ('open','in_progress') AND coalesce(f.weight, 'error') = 'error') AS open, "
                             "sum(f.status IN ('open','in_progress') AND f.weight = 'suggestion') AS suggestions, "
-                            "sum(f.status = 'decision') AS decision FROM feedback f JOIN exhibit e ON e.id = f.exhibit_id "
+                            "sum(f.status = 'decision') AS decision, "
+                            f"sum(f.created_at < datetime('now', '-{STALE_DAYS} days')) AS stale "
+                            "FROM feedback f JOIN exhibit e ON e.id = f.exhibit_id "
                             f"WHERE f.status IN ('open','in_progress','decision'){f} GROUP BY f.exhibit_id", a).fetchall()
-    return {"exhibits": {r["exhibit_id"]: {"open": r["open"], "decision": r["decision"], "suggestions": r["suggestions"]} for r in rows},
-            "decisions": sum(r["decision"] for r in rows), "open": sum(r["open"] for r in rows)}
+    return {"exhibits": {r["exhibit_id"]: {"open": r["open"], "decision": r["decision"], "suggestions": r["suggestions"],
+                                           "stale": r["stale"]} for r in rows},
+            "decisions": sum(r["decision"] for r in rows), "open": sum(r["open"] for r in rows),
+            "stale": sum(r["stale"] for r in rows), "stale_days": STALE_DAYS}
 
 
 # ------------------------------------------------------------------ verification stage of a slide

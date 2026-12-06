@@ -336,12 +336,17 @@ CREATE TABLE IF NOT EXISTS dataset (
                                           -- where it is (dataset_location), nothing copied, profiled or converted
   retrieved_at    TEXT,                   -- when the data was downloaded/obtained (citation)
   script          TEXT,                   -- script that produced or fetched it (provenance)
+  sketch          TEXT,                   -- owner's notes for the local model's description (guidance, not shown as description)
   -- texts with versions (3 Nov 2026, fundus.dataset_texts): laws, regulations, guidelines, standards, terms, policies.
   -- A dataset is a text when act_type is set; its versions are the text's versions (Fassungen) with their validity.
   identifier      TEXT,                   -- official identifier: ELI, CELEX, SR number, URL
   jurisdiction    TEXT,                   -- EU, CH, DE, US, … (or 'global' for a provider policy)
   act_type        TEXT CHECK (act_type IN ('law','regulation','directive','ordinance','guideline','standard','terms','policy','other')),
-  issuer          TEXT                    -- issuing body (parliament, ministry, standards body, provider)
+  issuer          TEXT,                   -- issuing body (parliament, ministry, standards body, provider)
+  -- storage-saving datasets (9 Nov 2026, fundus.dataset_storage): metadata stays, re-obtainable raw data can be evicted
+  origin          TEXT CHECK (origin IN ('downloaded','derived','own')),  -- NULL = inferred (dataset_storage.origin_of)
+  recipe          TEXT,                   -- JSON: how to obtain the data again (download_urls, command, note) + expected checksums
+  evicted_at      TEXT                    -- set: the current version's files are evicted (holding shown as 'evicted')
 );
 -- lineage: a derived dataset (version) built from input datasets (versions); stale when an input has a newer version
 CREATE TABLE IF NOT EXISTS dataset_input (
@@ -382,9 +387,21 @@ CREATE TABLE IF NOT EXISTS dataset_file (
   profile     TEXT,                       -- JSON: rows, columns [{name, type, nulls_pct, distinct, min, max, …, examples, top}]
   columns_n   INTEGER,                    -- table: number of columns (cached from the profile, for fast catalog counts)
   verified_at TEXT,                       -- fixity: last re-hash of the original (+ Parquet copy opened)
-  verified_ok INTEGER                     -- 1 ok, 0 failed, NULL never checked
+  verified_ok INTEGER,                    -- 1 ok, 0 failed, NULL never checked
+  evicted_at  TEXT                        -- original + Parquet copy deleted (dataset_storage.evict); sha/profile stay
 );
 CREATE INDEX IF NOT EXISTS ix_dataset_file ON dataset_file(dataset_id, version);
+-- small sample (<= 1000 rows, Parquet) of a table, kept when its data is evicted (preview, profile checks)
+CREATE TABLE IF NOT EXISTS dataset_sample (
+  file_id    INTEGER PRIMARY KEY REFERENCES dataset_file(id) ON DELETE CASCADE,
+  dataset_id INTEGER NOT NULL,
+  version    INTEGER NOT NULL,
+  sha        TEXT NOT NULL,             -- data/datasets/samples/<sha[:2]>/<sha>.parquet
+  rows       INTEGER NOT NULL,
+  bytes      INTEGER,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_dataset_sample ON dataset_sample(dataset_id);
 -- usage log of datasets (sessions, portal, CLI): show/preview/query/update count as uses, search_hit/ask_hit/portal_view as seen
 CREATE TABLE IF NOT EXISTS dataset_use (
   id         INTEGER PRIMARY KEY,
@@ -409,6 +426,19 @@ CREATE TABLE IF NOT EXISTS dataset_location (
   manifest     TEXT,                    -- JSON [{name, bytes, mtime}] (at most 2000 entries, then {"more": N})
   PRIMARY KEY (dataset_id, version)
 );
+-- datasets assigned to portal projects (5 Nov 2026, fundus.project_data): a dataset shows under the project in the portal,
+-- below its slide sets; many-to-many. Independent of dataset.project (a topic bucket that also drives visibility).
+-- folder: reserved for folders of data inside a project (accepted and returned, not used by the portal yet).
+CREATE TABLE IF NOT EXISTS project_dataset (
+  project    TEXT NOT NULL,             -- project slug (exhibit/exhibit_set.project)
+  dataset_id INTEGER NOT NULL REFERENCES dataset(id) ON DELETE CASCADE,
+  folder     TEXT,
+  position   INTEGER,
+  added_at   TEXT NOT NULL,
+  added_by   TEXT,
+  PRIMARY KEY (project, dataset_id)
+);
+CREATE INDEX IF NOT EXISTS ix_project_dataset ON project_dataset(dataset_id);
 
 CREATE TABLE IF NOT EXISTS changelog (
   id        INTEGER PRIMARY KEY,
@@ -1040,6 +1070,47 @@ CREATE TABLE IF NOT EXISTS photo_group_item (
   PRIMARY KEY (group_id, photo_id)
 );
 
+-- Media folders shared over Fundus Cloud (fundus/media_share.py, 3 Dec 2026). A share is a subscription: the folder (with
+-- its subfolders) goes to the recipients, later additions, rights changes and removals follow as incremental packages.
+CREATE TABLE IF NOT EXISTS media_share (
+  id           INTEGER PRIMARY KEY,
+  group_id     INTEGER NOT NULL REFERENCES photo_group(id) ON DELETE CASCADE,
+  recipients   TEXT NOT NULL,                 -- JSON list of emails (Fundus Cloud accounts)
+  purpose      TEXT NOT NULL DEFAULT 'internal' CHECK (purpose IN ('internal','teaching','external')),
+  state        TEXT NOT NULL DEFAULT 'active' CHECK (state IN ('active','stopped')),
+  confirmed_rights INTEGER NOT NULL DEFAULT 0, -- Falk confirmed that media with restricted rights may go along
+  created_at   TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  created_by   TEXT,
+  last_sent_at TEXT,
+  last_package TEXT,
+  last_error   TEXT,
+  tree_hash    TEXT,                          -- folder structure (titles, nesting) at the last send
+  packages     INTEGER NOT NULL DEFAULT 0
+);
+-- What the recipients of a share already have (state sent | removed) and the rights/metadata hash at that time.
+CREATE TABLE IF NOT EXISTS media_share_item (
+  share_id    INTEGER NOT NULL REFERENCES media_share(id) ON DELETE CASCADE,
+  sha         TEXT NOT NULL,
+  state       TEXT NOT NULL DEFAULT 'sent' CHECK (state IN ('sent','removed')),
+  meta_hash   TEXT,
+  sent_at     TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (share_id, sha)
+);
+-- Received shares (subscriptions from others): the writable root folder (recipient's own copy, 0.3.5), matched by (sender, share_gid).
+CREATE TABLE IF NOT EXISTS media_received_share (
+  id         INTEGER PRIMARY KEY,
+  sender     TEXT NOT NULL,
+  share_gid  TEXT NOT NULL,
+  group_id   INTEGER,                         -- root folder (NULL after the recipient left the share)
+  title      TEXT,
+  purpose    TEXT,
+  state      TEXT NOT NULL DEFAULT 'active' CHECK (state IN ('active','left')),
+  first_at   TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  last_at    TEXT,
+  packages   INTEGER NOT NULL DEFAULT 0,
+  UNIQUE (sender, share_gid)
+);
+
 -- Where a photo is used (slides built by sessions).
 CREATE TABLE IF NOT EXISTS photo_use (
   photo_id   INTEGER NOT NULL REFERENCES photo(id) ON DELETE CASCADE,
@@ -1163,7 +1234,7 @@ CREATE TABLE IF NOT EXISTS hypothesis_prereg (
   text            TEXT,                       -- the pre-registration as written (markdown, imports)
   frozen_at       TEXT,                       -- NULL = draft; set = immutable
   sha256          TEXT,                       -- of the canonical JSON of the frozen fields
-  time_source     TEXT,                       -- registered | stamp | heading | unknown (imports without a timestamp)
+  time_source     TEXT,                       -- registered | stamp | heading | unknown (imports without a timestamp) | external (registered elsewhere first)
   source          TEXT NOT NULL DEFAULT 'registered',   -- registered | imported:<file>
   created_at      TEXT NOT NULL
 );
@@ -1278,3 +1349,55 @@ CREATE TRIGGER IF NOT EXISTS tr_deviation_update BEFORE UPDATE ON hypothesis_dev
   BEGIN SELECT RAISE(ABORT, 'deviations are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS tr_deviation_delete BEFORE DELETE ON hypothesis_deviation
   BEGIN SELECT RAISE(ABORT, 'deviations are append-only'); END;
+
+-- Shared projects (0.3.5): local mirror of cloud_teams/{team}. One row per team this Fundus belongs to.
+CREATE TABLE IF NOT EXISTS team (
+  id          TEXT PRIMARY KEY,                 -- team id (random, same on every member's Fundus)
+  project     TEXT NOT NULL,                    -- local project slug the team is bound to
+  owner_uid   TEXT NOT NULL,
+  epoch       INTEGER NOT NULL DEFAULT 1,
+  state       TEXT NOT NULL DEFAULT 'active' CHECK (state IN ('invited','active','left','declined')),
+  role        TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('owner','member')),  -- my role
+  invited_by  TEXT,                             -- email of the inviting person (for 'invited')
+  inviter_fingerprint TEXT,
+  created     TEXT NOT NULL,
+  synced_at   TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_team_project ON team(project) WHERE state = 'active';
+CREATE TABLE IF NOT EXISTS team_member (
+  team        TEXT NOT NULL REFERENCES team(id) ON DELETE CASCADE,
+  uid         TEXT NOT NULL,
+  email       TEXT NOT NULL,
+  fingerprint TEXT,
+  role        TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('owner','member')),
+  state       TEXT NOT NULL DEFAULT 'active' CHECK (state IN ('invited','active','removed')),
+  joined      TEXT,
+  PRIMARY KEY (team, uid)
+);
+CREATE TABLE IF NOT EXISTS team_item (
+  team        TEXT NOT NULL REFERENCES team(id) ON DELETE CASCADE,
+  gid         TEXT NOT NULL,                    -- exhibit.global_id (slides) or the global id of a deck/set/folder/media
+  kind        TEXT NOT NULL CHECK (kind IN ('slide','deck','set','folder','media')),
+  version     INTEGER NOT NULL DEFAULT 0,       -- register head version I have locally (0 = not yet checked in)
+  head_sha    TEXT,                             -- sha256 of the plaintext of that version
+  head_author TEXT,                             -- uid
+  lock_uid    TEXT, lock_email TEXT, lock_since TEXT, lock_expires TEXT,
+  local_state TEXT NOT NULL DEFAULT 'clean' CHECK (local_state IN ('clean','checked_out','draft','conflict','new','deleted')),
+  last_local_change TEXT,                       -- ISO time of the newest local version (auto check-in after 10 min quiet)
+  new_from    TEXT,                             -- email of the author of a head I received but have not looked at ("neue Version")
+  synced_at   TEXT,
+  PRIMARY KEY (team, gid)
+);
+CREATE INDEX IF NOT EXISTS ix_team_item_state ON team_item(team, local_state);
+CREATE TABLE IF NOT EXISTS team_event (
+  id          INTEGER PRIMARY KEY,
+  team        TEXT NOT NULL,
+  kind        TEXT NOT NULL CHECK (kind IN ('checkin','lock','release','delete','member','sync','conflict','invite')),
+  gid         TEXT,
+  uid         TEXT,
+  email       TEXT,
+  actor       TEXT,                             -- session name / 'portal' / 'poller'
+  detail      TEXT,                             -- JSON
+  at          TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_team_event_at ON team_event(team, at);

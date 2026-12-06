@@ -1,5 +1,8 @@
 /**
- * Ansicht „Verwaltung“ (#verwaltung): Einstellungen dieses Fundus. Erstes Feld: Fundus Cloud (fundus/cloud.py).
+ * Ansicht „Verwaltung“ (#verwaltung, Zahnrad unten in der Seitenleiste): Reiter Lokales Modell, Gemini, Allgemein
+ * (admin-settings.js, /api/admin/settings), Fundus Cloud (unten) und System (/api/admin/system). Reiter im Hash: ?t=llm.
+ *
+ * Fundus Cloud (fundus/cloud.py):
  * - Verbinden mit E-Mail und Passwort (gibt es das Konto, wird angemeldet, sonst angelegt). Die E-Mail wird nicht
  *   geprüft; das Passwort verlässt diesen Fundus nur als abgeleiteter Schlüssel (Argon2id), Google sieht es nie.
  * - Bei der Registrierung einmalig der Wiederherstellungscode; danach Fingerabdruck (6 Wörter) zum Vergleichen am Telefon.
@@ -10,6 +13,31 @@
 import { el, pageHead, card, emptyNote, badge, confirmDialog } from '../lib/dom.js';
 import * as fmt from '../lib/fmt.js';
 import { cloudApi, fpWords } from './cloud-ui.js';
+import { renderSettings, renderSystem } from './admin-settings.js';
+import { segmented } from '../lib/dom.js';
+
+const TABS = [
+  { value: 'llm', label: 'Sprachmodell', group: 'llm' },
+  { value: 'gemini', label: 'Gemini', group: 'gemini' },
+  { value: 'allgemein', label: 'Allgemein', group: 'general' },
+  { value: 'cloud', label: 'Fundus Cloud' },
+  { value: 'system', label: 'System' },
+];
+
+export function render(root, ctx) {
+  const q = new URLSearchParams(location.hash.split('?')[1] ?? '');
+  const tab = TABS.find((t) => t.value === q.get('t')) ?? TABS[0];
+  const tabs = segmented(TABS.map(({ value, label }) => ({ value, label })), tab.value,
+    (v) => { location.hash = v === TABS[0].value ? '#verwaltung' : `#verwaltung?t=${v}`; }, 'Bereich');
+  tabs.el.classList.add('dk-tabs');
+  root.append(pageHead({ title: 'Verwaltung', accent: 'Verwaltung',
+    lede: 'Einstellungen dieses Fundus: Sprachmodell (lokal oder extern) und Gemini ein- und ausschalten, einrichten und testen; Name und Adresse, Fundus Cloud, Systemzustand.' }), tabs.el);
+  const body = el('div.ad-body');
+  root.append(body);
+  if (tab.group) return renderSettings(body, ctx, tab.group);
+  if (tab.value === 'system') return renderSystem(body, ctx);
+  return renderCloud(body, ctx);
+}
 
 const arr = (v) => (Array.isArray(v) ? v : []);
 /** Zeiten vom Server: „YYYY-MM-DD HH:MM:SS“ in UTC oder ISO mit Zone. */
@@ -17,14 +45,13 @@ const when = (s) => { if (!s) return '–'; const t = String(s); return fmt.date
 const STATE = { uploading: ['wird hochgeladen', ''], sent: ['im Postfach', ''], delivered: ['abgeholt', 'ok'], expired: ['abgelaufen', 'warn'],
   failed: ['fehlgeschlagen', 'danger'], received: ['erhalten', 'ok'], held_key: ['zurückgehalten: Schlüssel geändert', 'danger'], pending: ['wartet', ''] };
 
-export function render(root, ctx) {
+function renderCloud(root, ctx) {
   let alive = true;
   const statusCard = el('div');
   const contactsCard = el('div');
   const packagesCard = el('div');
-  root.append(pageHead({ title: 'Verwaltung', accent: 'Verwaltung',
-    lede: 'Einstellungen dieses Fundus. Fundus Cloud: Folien Ende-zu-Ende verschlüsselt mit anderen Fundus-Installationen austauschen – ein Paket je Versand; Firebase ist nur Postfach und Adressbuch, Google sieht keine Inhalte.' }),
-  el('div.cl-grid', statusCard, contactsCard), packagesCard);
+  root.append(el('p.small.muted.ad-lede', 'Folien Ende-zu-Ende verschlüsselt mit anderen Fundus-Installationen austauschen – ein Paket je Versand; Firebase ist nur Postfach und Adressbuch, Google sieht keine Inhalte.'),
+    el('div.cl-grid', statusCard, contactsCard), packagesCard);
 
   let st = null;
   async function load() {

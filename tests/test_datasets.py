@@ -435,3 +435,75 @@ def test_cli_add_applies_set_and_next_expected(tmp_path):
     assert out.returncode == 0, out.stderr
     row = sqlite3.connect(db).execute("SELECT frequency, next_expected, update_hint FROM dataset").fetchone()
     assert row == ("annual", "2027-03", "see url")
+
+
+def test_sketch_guides_the_description_and_triggers_redescribe(store, tmp_path):
+    """The owner's sketch reaches the local model as guidance; changing it queues a new description (Falk, 5 Nov 2026)."""
+    d = tmp_path / "sk"
+    d.mkdir()
+    (d / "t.csv").write_text("kanton,anteil\nZH,12\nBE,8\n")
+    res = ds.add(store, [d / "t.csv"], title="Umfrage", sketch="32 Interviews mit Pflegeleitungen, Herbst 2026; Spital B nur teilweise")
+    llm = FakeLLM()
+    ds.set_llm(llm)
+    ds.describe_one(store, res["dataset"], llm=llm)
+    assert "Spital B nur teilweise" in llm.prompts[-1] and '"sketch"' in llm.prompts[-1]
+    assert ds.get(store, res["ref"])["sketch"].startswith("32 Interviews")
+    assert store.db.execute("SELECT status FROM dataset WHERE id = ?", (res["dataset"],)).fetchone()[0] == "described"
+    ds.update(store, res["ref"], {"sketch": "40 Interviews, Herbst 2026"})
+    assert store.db.execute("SELECT status FROM dataset WHERE id = ?", (res["dataset"],)).fetchone()[0] == "new"
+
+
+def test_mcp_redescribe_queues_a_new_description(store, tmp_path):
+    m.configure(store.path)
+    d = tmp_path / "rd"
+    d.mkdir()
+    (d / "t.csv").write_text("a,b\n1,2\n")
+    out = json.loads(m.fundus_dataset_add([str(d / "t.csv")], title="Neu beschreiben", visibility="internal", project="x"))
+    store.db.execute("UPDATE dataset SET status = 'described' WHERE id = ?", (out["dataset"],))
+    store.db.commit()
+    r = json.loads(m.fundus_dataset(out["ref"], action="redescribe", project="x"))
+    assert r["queued"] == out["dataset"]
+    assert store.db.execute("SELECT status FROM dataset WHERE id = ?", (out["dataset"],)).fetchone()[0] == "new"
+
+
+def test_profile_time_with_time_zone_column(tmp_path):
+    """TIME WITH TIME ZONE columns are summarised as text (DuckDB aborted on SAP SALT), original type reported."""
+    import duckdb
+    from fundus import datasets as dsm
+    pq = tmp_path / "t.parquet"
+    con = duckdb.connect()
+    con.execute(f"COPY (SELECT range AS id, TIMETZ '12:30:00+02' AS t FROM range(5)) TO '{pq}' (FORMAT parquet)")
+    con.close()
+    prof = dsm.profile(pq)
+    assert prof["rows"] == 5
+    types = {c["name"]: c["type"] for c in prof["columns"]}
+    assert "TIME WITH TIME ZONE" in types["t"].upper()
+
+
+def test_csv_keeps_rows_that_break_the_sniffed_type(store, tmp_path):
+    # BIS WS_EER: dates sniffed from the first 200,000 daily rows, later monthly periods ('2026-09') were dropped silently
+    p = tmp_path / "eer.csv"
+    with open(p, "w", encoding="utf-8") as f:
+        f.write("FREQ,TIME_PERIOD,OBS_VALUE\n")
+        for i in range(400_000):
+            f.write(f"D,{2000 + i // 400}-01-{1 + i % 28:02d},{i}\n")
+        for m in range(1, 13):
+            f.write(f"M,2026-{m:02d},{m}\n")
+    res = ds.add(store, [p], title="EER")
+    t = ds.get(store, res["ref"])["tables_detail"][0]
+    assert t["rows"] == 400_012
+    con = ds._duck(store)
+    assert con.execute(f"SELECT count(*) FROM read_parquet('{t['path']}') WHERE FREQ = 'M'").fetchone()[0] == 12
+
+
+def test_csv_keeps_rows_with_non_utf8_bytes(store, tmp_path):
+    # WIPO/US AI inventory: Windows-1252 bytes in some lines – DuckDB dropped those lines silently
+    p = tmp_path / "mixed.csv"
+    p.write_bytes("name,office\nÄmter,CH\n".encode("utf-8") + "Agency\x92s tool,US\n".encode("latin-1").replace(b"\xc2", b"")
+                  + b"plain,DE\n")
+    res = ds.add(store, [p], title="Mixed")
+    t = ds.get(store, res["ref"])["tables_detail"][0]
+    assert t["rows"] == 3
+    con = ds._duck(store)
+    vals = [r[0] for r in con.execute(f"SELECT name FROM read_parquet('{t['path']}') ORDER BY name").fetchall()]
+    assert vals == ["Agency’s tool", "plain", "Ämter"]

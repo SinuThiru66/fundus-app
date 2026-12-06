@@ -34,7 +34,8 @@ export const LABELS = {
   frequency: { ...Object.fromEntries(FREQ.slice(1)), none: 'ohne Rhythmus' },
   visibility: { public: 'öffentlich', internal: 'intern' },
   lifecycle: { active: 'aktiv', superseded: 'ersetzt', withdrawn: 'zurückgezogen' },
-  holding: { stored: 'in Fundus gespeichert', reference: 'Referenz (bleibt am Ort)' },
+  holding: { stored: 'in Fundus gespeichert', reference: 'Referenz (bleibt am Ort)', evicted: 'ausgelagert (anforderbar)' },
+  origin: { downloaded: 'heruntergeladen', derived: 'abgeleitet', own: 'eigene Daten' },
   kind: { raw: 'Ausgangsdaten', derived: 'abgeleitet (aus anderen Datensätzen)', crosswalk: 'Umschlüsselung (Code-Zuordnung)', text: 'Text mit Fassungen' },
   act_type: { law: 'Gesetz', regulation: 'Verordnung (EU-Verordnung)', directive: 'Richtlinie (EU-Richtlinie)', ordinance: 'Verordnung (Ausführungsrecht)',
     guideline: 'Leitlinie', standard: 'Norm / Standard', terms: 'Nutzungsbedingungen', policy: 'Policy eines Anbieters', other: 'anderer Text' },
@@ -59,6 +60,7 @@ export const FACETS = [
   { key: 'jurisdiction', title: 'Rechtsraum', of: (d) => (d.kind === 'text' && d.jurisdiction ? [d.jurisdiction] : []) },
   { key: 'act_type', title: 'Textart', of: (d) => (d.kind === 'text' && d.act_type ? [d.act_type] : []) },
   { key: 'holding', title: 'Ablage', of: (d) => [d.holding || 'stored'] },
+  { key: 'origin', title: 'Herkunftsart', of: (d) => (d.origin ? [d.origin] : []) },
   { key: 'visibility', title: 'Sichtbarkeit', of: (d) => [d.visibility || 'public'] },
   { key: 'size', title: 'Grösse', of: (d) => [d.size_class || sizeClass(d.bytes)] },
   { key: 'status', title: 'Beschreibung', of: (d) => [d.status || 'described'] },
@@ -84,23 +86,28 @@ export function facetLabel(cat, key, value) {
 const prettify = (v) => (/^[a-z]{2}$/.test(v) ? v.toUpperCase() : String(v).replace(/-/g, ' '));
 
 // ---------------------------------------------------------------- Katalog laden
-let cache = null;   // {key, at, promise}
-export function loadCatalog({ removed = false, force = false } = {}) {
-  const key = removed ? 'removed' : 'active';
-  if (!force && cache && cache.key === key && Date.now() - cache.at < 45000) return cache.promise;
+let cache = {};   // {active|removed|…-slim: {at, promise}}
+/** Katalog laden. slim: nur die Listenfelder (Tabelle, Facetten, Suche; GET …/catalog?slim=1) – der Katalog-Reiter lädt
+ *  Einzelheiten je Datensatz erst im Inspector; Abdeckung, Archiv und Steckbrief brauchen den vollen Katalog. */
+export function loadCatalog({ removed = false, force = false, slim = false } = {}) {
+  const key = `${removed ? 'removed' : 'active'}${slim ? '-slim' : ''}`;
+  const c = cache[key];
+  if (!force && c && Date.now() - c.at < 45000) return c.promise;
+  const fullKey = key.replace('-slim', '');
+  if (slim && !force && cache[fullKey] && Date.now() - cache[fullKey].at < 45000) return cache[fullKey].promise;   // der volle tut es auch
   const promise = (async () => {
-    try { return enrich(await api(`/catalog?removed=${removed ? 1 : 0}`)); }
+    try { return enrich(await api(`/catalog?removed=${removed ? 1 : 0}${slim ? '&slim=1' : ''}`)); }
     catch (e) {
       if (e.status !== 404 && e.status !== 405 && !/not found|HTTP 4/i.test(e.message)) throw e;
       const d = await api(`?limit=500${removed ? '&removed=1' : ''}`);
       return enrich(normalize(d));
     }
   })();
-  cache = { key, at: Date.now(), promise };
-  promise.catch(() => { if (cache?.promise === promise) cache = null; });
+  cache[key] = { at: Date.now(), promise };
+  promise.catch(() => { if (cache[key]?.promise === promise) delete cache[key]; });
   return promise;
 }
-export const dropCatalog = () => { cache = null; };
+export const dropCatalog = () => { cache = {}; };
 
 const YEAR = /(?<!\d)(1[6-9]\d\d|20\d\d)(?!\d)/g;
 export function periodYears(p) {
@@ -155,6 +162,7 @@ export function badges(d, cat) {
     d.lifecycle === 'withdrawn' ? badge('zurückgezogen', 'danger') : null,
     d.dormant ? badge('ruhend', 'outline') : null,
     d.holding === 'reference' ? badge('Referenz', 'accent') : null,
+    d.holding === 'evicted' ? badge('ausgelagert – anforderbar', 'accent') : null,
     isText(d) ? badge('Text mit Fassungen', 'accent') : null,
     d.kind === 'crosswalk' ? badge('Umschlüsselung', 'outline') : null,
     (d.inputs_n ?? arr(d.inputs).length) > 0 ? badge('abgeleitet', 'outline') : null,
@@ -191,6 +199,7 @@ export function glyphs(d) {
     d.lifecycle === 'withdrawn' ? glyph('ban', 'zurückgezogen', 'crit') : null,
     d.dormant ? glyph('moon', 'ruhend – 90 Tage nicht genutzt') : null,
     d.holding === 'reference' ? glyph('link', 'Referenz – Rohdaten bleiben an ihrem Ort', 'accent') : null,
+    d.holding === 'evicted' ? glyph('moon', 'ausgelagert – Metadaten und Stichprobe vorhanden, Daten anforderbar', 'accent') : null,
     isText(d) ? glyph('text', `Text mit Fassungen${d.version > 1 ? ` (${d.version} Fassungen)` : ''}`, 'accent') : null,
     d.kind === 'crosswalk' ? glyph('swap', 'Umschlüsselung (Code-Zuordnung)') : null,
     (d.inputs_n ?? 0) > 0 ? glyph('branch', `abgeleitet aus ${d.inputs_n} ${d.inputs_n === 1 ? 'Datensatz' : 'Datensätzen'}`) : null,

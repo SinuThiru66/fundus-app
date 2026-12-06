@@ -38,26 +38,31 @@ def test_add_observation_with_series_and_duplicates(db):
     r3 = call(m.fundus_add, "observation", {"metric": "Dealers using AI tools", "value": 57, "unit": "%",
                                             "period": "2024"}, document=DOC, tags=TAGS)
     assert r3["created"] and r["id"] in [d["id"] for d in r3["possible_duplicates"]]
-    s = call(m.fundus_series, "cdk-dealer-ai")
+    s = call(m.fundus_series, series_id="cdk-dealer-ai")
     assert s["observations"][0]["source"]["publisher"] == "CDK Global"
     g = call(m.fundus_get, "observation", str(r["id"]))
     assert g["origin"][0]["project"] == "acme" and g["tags"]["project"] == ["acme"]
     assert g["document"]["publisher"]["type"] == "vendor"
 
 
-def test_add_requires_tags_and_note_for_verified(db):
+def test_add_requires_tags_and_sessions_never_verify(db):
     e = call(m.fundus_add, "quote", {"text": "AI will not replace the advisor."}, document=DOC, tags={"industry": ["retail"]})
     assert "topic" in e["error"]
     e = call(m.fundus_add, "quote", {"text": "x"}, document=DOC, tags={"industry": ["space"], "topic": ["ai"]})
     assert "unknown vocabulary" in e["error"]
-    e = call(m.fundus_add, "quote", {"text": "x"}, document=DOC, tags=TAGS, verified=True)
-    assert "verification_note" in e["error"]
+    # 0.3: verified=true from a session is stored as unverified, the note is kept as the session's check
     ok = call(m.fundus_add, "quote", {"text": "AI will not replace the advisor.", "speaker": "Jane"}, document=DOC,
               tags=TAGS, verified=True, verification_note="checked p. 4 of the PDF")
-    assert ok["status"] == "verified"
+    assert ok["status"] == "unverified" and any("not set to verified" in w for w in ok["warnings"])
     g = call(m.fundus_get, "quote", str(ok["id"]))
-    assert "Verified: checked p. 4" in g["notes"] and any(h["action"] == "verify" for h in g["history"])
-    # re-adding unverified does not downgrade
+    assert "Session check (not an independent verification): checked p. 4" in g["notes"]
+    assert not any(h["action"] == "verify" for h in g["history"])
+    # Falk on the CLI may verify; re-adding unverified does not downgrade
+    from fundus import verify
+    st = m._store()
+    verify.set_verified(st, "quote", ok["id"], "checked p. 4 myself", actor="cli")
+    with pytest.raises(PermissionError):
+        verify.set_verified(st, "quote", ok["id"], "x", actor="mcp:SPARK X")
     again = call(m.fundus_add, "quote", {"text": "AI will not replace the advisor.", "speaker": "Jane"}, document=DOC,
                  tags=TAGS)
     assert again["id"] == ok["id"] and again["status"] == "verified"
@@ -83,13 +88,13 @@ def test_document_title_fallback_and_unknown_fields(db):
 def test_update_verify_and_mark_checked(db):
     r = call(m.fundus_add, "observation", {"metric": "Dealers using AI", "value": 55, "unit": "%", "period": "2024"},
              document=DOC, tags=TAGS, series={"id": "s1", "name": "Dealers using AI", "frequency": "annual"})
-    e = call(m.fundus_update, "observation", str(r["id"]), {"status": "verified"})
-    assert "note" in e["error"]
     u = call(m.fundus_update, "observation", str(r["id"]), {"status": "verified", "tags": {"region": ["de"]}},
              note="matches chart 3")
-    assert u["changed"]["status"] == "verified"
+    assert "status" not in u["changed"] and u["status"] == "unverified" and "not set to verified" in u["warnings"][0]
     g = call(m.fundus_get, "observation", str(r["id"]))
-    assert "de" in g["tags"]["region"] and "Verified: matches chart 3" in g["notes"]
+    assert "de" in g["tags"]["region"] and "Session check (not an independent verification): matches chart 3" in g["notes"]
+    d = call(m.fundus_update, "observation", str(r["id"]), {"status": "disputed"}, note="chart 3 says 54")
+    assert d["changed"]["status"] == "disputed"
     t = call(m.fundus_update_targets)
     assert t["targets"][0]["id"] == "s1" and t["targets"][0]["reason"] == "never_checked"
     c = call(m.fundus_mark_checked, "s1", next_expected="2027-11", update_hint="cdk.example, November")
@@ -120,7 +125,7 @@ def test_overview_vocab_and_add_vocab(db):
          tags={"industry": ["healthcare"], "topic": ["genai"]})
     o = call(m.fundus_overview, industry="healthcare")
     assert o["counts"]["study"] == 1 and o["newest"][0]["kind"] == "study"
-    v = call(m.fundus_vocab, "topic")
+    v = call(m.fundus_vocab, facet="topic")
     assert any(x["value"] == "genai" and x["n"] == 1 for x in v["topic"])
     assert call(m.fundus_add_vocab, "topic", "Ambient Scribes", "Ambient scribes", parent="genai")["value"] == "ambient-scribes"
     assert call(m.fundus_add, "quote", {"text": "q"}, tags={"industry": ["healthcare"], "topic": ["ambient-scribes"]})["id"]
@@ -212,7 +217,7 @@ def test_http_server_initialize_and_host_protection(db):
         if sid:
             _post(port, {"jsonrpc": "2.0", "method": "notifications/initialized"}, session=sid)
         status, text, _ = _post(port, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, session=sid)
-        assert status == 200 and "fundus_add_series" in text
+        assert status == 200 and "fundus_series" in text
     finally:
         proc.terminate()
         proc.wait(timeout=10)

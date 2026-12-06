@@ -373,8 +373,15 @@ def _code_key(code: str):
 
 
 # ------------------------------------------------------------------ hypotheses
+def _code_num(slug: str | None) -> str | None:
+    """The series part of a code: serie-11 → '11', serie-11-2 → '11.2' (sub-series, as the imported codes H11.2.x);
+    other slugs: their trailing number. Before 15 Nov 2026 a sub-series got only its last number (F2.1 instead of F11.2.x)."""
+    m = re.fullmatch(r"serie-(\d+(?:-\d+)*)", slug or "")
+    return m.group(1).replace("-", ".") if m else _series_num(slug)
+
+
 def _next_code(store: Store, table: str, prefix: str, series_id: int | None, series_slug: str | None) -> str:
-    num = _series_num(series_slug) if series_slug else None
+    num = _code_num(series_slug) if series_slug else None
     base = f"{prefix}{num}." if num else (f"{prefix}{series_id}." if series_id else f"{prefix}-")
     n = 0
     for (c,) in store.db.execute(f"SELECT code FROM {table} WHERE coalesce(series_id, 0) = ?", (series_id or 0,)):
@@ -529,7 +536,26 @@ def _missing_prereg(p: dict) -> list[str]:
     return [k for k in PREREG_REQUIRED if not (p.get(k) or "").strip()]
 
 
-def preregister(store: Store, ref, fields: dict | None = None, actor: str | None = None, series=None) -> dict:
+def preregister_external(store: Store, ref, frozen_at: str, source: str, fields: dict | None = None,
+                         actor: str | None = None, series=None) -> dict:
+    """Freeze a pre-registration that was registered ELSEWHERE first (OSF, AsPredicted, a journal): frozen_at is the
+    external freeze time (local time, 'YYYY-MM-DD HH:MM[:SS]'), time_source 'external', source 'external:<source>'
+    (registry id/URL and where its checksum lies). Same completeness rule as preregister; the frozen_at is compared
+    with the results like any other (prereg_after_result)."""
+    fa = str(frozen_at or "").strip().replace("T", " ")
+    try:
+        fa = datetime.strptime(fa, "%Y-%m-%d %H:%M:%S" if fa.count(":") == 2 else "%Y-%m-%d %H:%M").strftime("%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        raise ValueError("frozen_at must be local time 'YYYY-MM-DD HH:MM[:SS]'") from None
+    if fa > _now():
+        raise ValueError(f"frozen_at {fa} lies in the future")
+    if not (source or "").strip():
+        raise ValueError("source required: the external registration (id/URL, where its checksum lies)")
+    return preregister(store, ref, fields, actor, series, _external=(fa, f"external:{source.strip()}"))
+
+
+def preregister(store: Store, ref, fields: dict | None = None, actor: str | None = None, series=None,
+                _external: tuple | None = None) -> dict:
     """Freeze the pre-registration (draft + fields): refused when statement, direction, measures, data/material, method
     or decision rule is missing. Afterwards nothing of it can change – only deviations are appended."""
     h = hyp_row(store, ref, series)
@@ -552,6 +578,8 @@ def preregister(store: Store, ref, fields: dict | None = None, actor: str | None
     if miss:
         raise ValueError(f"pre-registration of {h['code']} refused – missing: {', '.join(miss)} "
                          f"(required: statement, direction, measures/operationalisation, data or material, method, decision rule)")
+    if _external:
+        return _freeze(store, h, p, _external[0], "external", _external[1], actor)
     return _freeze(store, h, p, _now(), "registered", "registered", actor)
 
 

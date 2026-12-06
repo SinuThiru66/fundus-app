@@ -15,6 +15,14 @@ def test_document_dedup_by_url_and_fill(store):
     assert store.db.execute("SELECT count(DISTINCT url_key) FROM document").fetchone()[0] == 1
 
 
+def test_bare_host_url_matches_only_same_title(store):
+    with store.batch("t"):
+        a = store.document("OECD ICT usage, Switzerland 2023", url="https://data-explorer.oecd.org/")
+        b = store.document("Own computation from dataset:15", url="https://data-explorer.oecd.org")
+        c = store.document("oecd ict usage, switzerland 2023", url="https://data-explorer.oecd.org/")
+    assert a != b and a == c
+
+
 def test_add_is_idempotent_with_origin_and_logs_value_change(store):
     with store.batch("t"):
         d = store.document("S", url="https://s.org")

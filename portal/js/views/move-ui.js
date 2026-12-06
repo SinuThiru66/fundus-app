@@ -28,7 +28,7 @@ export function moveDialog({ mode, projects, from, what }) {
     const psel = el('select.input', { 'aria-label': 'Projekt' }, others.map((p) => el('option', { value: p.project }, `${pname(p)}${p.title ? ` (${p.project})` : ''}`)),
       mode === 'set' ? el('option', { value: '__new' }, '+ neues Projekt …') : null);
     psel.value = mode === 'slides' ? from.project : (others[0]?.project ?? '__new');
-    const newp = el('input.input', { type: 'text', placeholder: 'Kennung des neuen Projekts, z. B. hsg-ai-studio', hidden: true, 'aria-label': 'Neues Projekt' });
+    const newp = el('input.input', { type: 'text', placeholder: 'Kennung des neuen Projekts, z. B. kunde-strategie-2027', hidden: true, 'aria-label': 'Neues Projekt' });
     const ssel = el('select.input', { 'aria-label': 'Foliensatz' });
     const fillSets = () => {
       const p = arr(projects).find((x) => x.project === psel.value);

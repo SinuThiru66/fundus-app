@@ -15,6 +15,8 @@ back exactly as when no model is reachable (full-text search, ungrouped hits, de
 from __future__ import annotations
 
 import base64
+import contextlib
+import contextvars
 import json
 import re
 import urllib.error
@@ -56,8 +58,30 @@ def _headers(s: dict) -> dict:
     return h
 
 
+_interactive = contextvars.ContextVar("fundus_llm_interactive", default=False)
+
+
+@contextlib.contextmanager
+def interactive():
+    """Model calls inside run with llm_priority_interactive (searches and questions someone waits for) instead of
+    llm_priority (background jobs: descriptions, annotation, embedding the archive)."""
+    tok = _interactive.set(True)
+    try:
+        yield
+    finally:
+        _interactive.reset(tok)
+
+
+def priority(s: dict) -> int | None:
+    p = s.get("priority_interactive") if _interactive.get() else None
+    return p if p is not None else s.get("priority")
+
+
 def post(url: str, body: dict, timeout: float, s: dict | None = None) -> dict:
     s = s or settings()
+    p = priority(s)
+    if s.get("api") == "openai" and p is not None and "model" in body and "priority" not in body:
+        body = {**body, "priority": int(p)}     # vLLM priority scheduling (smaller = more urgent)
     req = urllib.request.Request(url, json.dumps(body).encode(), _headers(s))
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read())
@@ -131,6 +155,8 @@ def openai_chat_json(model: str, messages: list, schema: dict | None = None, max
             else:
                 msgs.insert(0, {"role": "system", "content": hint})
         body = {"model": model, "messages": msgs, "temperature": 0, "max_tokens": int(max_tokens), "stream": False}
+        if s.get("no_think"):
+            body["chat_template_kwargs"] = {"enable_thinking": False}
         rf = _response_format(kind, schema)
         if rf:
             body["response_format"] = rf
@@ -227,6 +253,12 @@ def check(db_path=None, quick: bool = False, timeout: float = 600) -> dict:
         c["endpoint"] = {"ok": False, "error": f"{type(e).__name__}: {e}"[:300]}
         rep["warnings"].append(f"endpoint {s['url']} does not answer – is the server running? (api = {s['api']})")
         return rep
+    rep["embed_url"] = s["embed_url"]
+    if s["api"] == "openai" and s["embed_url"] != s["url"]:
+        try:
+            available = available + [m.get("id") for m in get(openai_base(s["embed_url"]) + "/models", 10, s).get("data", [])]
+        except Exception as e:     # noqa: BLE001
+            rep["warnings"].append(f"embedding endpoint {s['embed_url']} does not answer: {type(e).__name__}"[:200])
     for role in ("text", "vision", "embed"):
         name = rep["models"][role]
         present = _have(name, available) if available else None

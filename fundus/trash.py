@@ -5,7 +5,9 @@ origin is kept in `trash`, together with the deck/saved-search rows that were ta
 back). Trashed slides disappear from the gallery, the slide search, fundus_search, decks and saved searches. After 30 days
 (nightly `fundus trash purge --expired`) or when Falk empties the trash in the portal they are deleted for good: rows,
 versions, feedback, and the stored files no other slide uses. The evidence of a project (data points, documents) is not
-touched – only its slides.
+touched – only its slides. Datasets assigned to a trashed project (fundus.project_data) stay assigned and come back with
+a restore; meanwhile the portal hides a project that is in the trash and has no slide sets. Purging the project drops
+those assignments (the links, never the datasets).
 
 The project folders still hold the files, so the nightly sync and render.sh (or fundus render) would register a deleted slide again. That
 is prevented: a slide in the trash is found by its old identity (`exhibit_alias`, reason 'trashed') or because its set
@@ -120,6 +122,12 @@ def trash_slides(store: Store, refs, actor: str = "cli") -> dict:
     """Slides (ids or refs) into the trash – one trash entry per slide."""
     refs = refs if isinstance(refs, (list, tuple)) else [refs]
     out = []
+    try:                    # shared project (0.3.5): mark the slides deleted in the team register first (needs the lock)
+        from fundus import team as _team
+        if _team.tdb_ready(store) and not _team.applying():
+            _team.hook_trashed(store, [ex._resolve(store, r, include_internal=True)["id"] for r in refs], actor=actor)
+    except LookupError:
+        pass
     with store.batch(actor):
         rows = [ex._resolve(store, r, include_internal=True) for r in refs]
         if any(r["project"] == TRASH for r in rows):
@@ -297,6 +305,9 @@ def _purge_one(store: Store, t: dict, actor: str) -> dict:
         for o in json.loads(t["origin"]).get("sets") or []:
             store.db.execute("DELETE FROM exhibit_lock WHERE target = 'set' AND target_id = ?", (o["set_id"],))
             store.db.execute("DELETE FROM exhibit_set WHERE id = ? AND project = ?", (o["set_id"], TRASH))
+    if t["kind"] == "project":         # the project's data links go (never the datasets) unless it has slide sets again
+        from fundus import project_data
+        project_data.drop_purged_project(store, t["ref"])
     store.db.execute("UPDATE trash SET state = 'purged', done_at = ?, done_by = ? WHERE id = ?", (_now(), actor, t["id"]))
     store.log("trash", t["id"], "purge", {"kind": t["kind"], "ref": t["ref"], "slides": len(eids)})
     return {"id": t["id"], "slides": len(eids), "shas": shas}
@@ -348,6 +359,108 @@ def listing(store: Store, state: str = "trashed", limit: int = 200) -> dict:
                     "days_left": max(0, left) if left is not None else None, "previews": prev, "state": t["state"]})
     n = store.db.execute("SELECT count(*), coalesce(sum(json_array_length(exhibits)), 0) FROM trash WHERE state = 'trashed'").fetchone()
     return {"items": out, "entries": n[0], "slides": n[1], "days": DAYS}
+
+
+OP_GAP = 5          # seconds: slide entries of one actor and project this close together belong to one operation
+
+
+def _secs(ts: str) -> float:
+    return datetime.strptime(ts, "%Y-%m-%d %H:%M:%S").timestamp()
+
+
+def _preview(store: Store, eid: int) -> str | None:
+    v = store.db.execute("SELECT v.png_sha FROM exhibit e JOIN exhibit_version v ON v.exhibit_id = e.id AND v.n = e.current_version "
+                         "WHERE e.id = ?", (eid,)).fetchone()
+    return ex.url(v["png_sha"], "preview.png", TRASH, True) if v else None
+
+
+def operations(store: Store, limit: int = 500) -> dict:
+    """The trash grouped by deletion operation (portal #lebenszyklus): a trashed set or project is one operation; slides
+    trashed together (trash_slides writes one entry per slide in one batch) are grouped by actor, origin project and time
+    (consecutive entries at most OP_GAP seconds apart). Each operation: its trash entry ids (restore/purge them together),
+    kind 'set' | 'project' | 'selection' (several slides) | 'exhibit' (one slide), title, origin project and set, slide
+    count, who, when, days left (of the earliest entry) and up to four previews. Slides of an operation: op_slides."""
+    rows = _rows(store, "SELECT * FROM trash WHERE state = 'trashed' ORDER BY id")
+    ptitle = {r["slug"]: r["title"] for r in store.db.execute("SELECT slug, title FROM project")}
+    stitle = {}
+
+    def set_title(sid):
+        if sid not in stitle:
+            r = store.db.execute("SELECT title, slug FROM exhibit_set WHERE id = ?", (sid,)).fetchone()
+            stitle[sid] = (r["title"] or r["slug"]) if r else None
+        return stitle[sid]
+
+    groups: list[list[dict]] = []
+    for t in rows:
+        g = groups[-1] if groups else None
+        if (t["kind"] == "exhibit" and g and g[-1]["kind"] == "exhibit" and g[-1]["trashed_by"] == t["trashed_by"]
+                and g[-1]["project"] == t["project"] and abs(_secs(t["trashed_at"]) - _secs(g[-1]["trashed_at"])) <= OP_GAP):
+            g.append(t)
+        else:
+            groups.append([t])
+    now = datetime.now()
+    out = []
+    for g in groups:
+        first = g[0]
+        eids = [e for t in g for e in json.loads(t["exhibits"])]
+        sets = []
+        for t in g:
+            o = json.loads(t["origin"])
+            for s in (o.get("sets") or [{"set_id": o.get("set_id"), "title": None}]):
+                name = s.get("title") or set_title(s.get("set_id")) or s.get("set_slug")
+                if name and name not in sets:
+                    sets.append(name)
+        if first["kind"] in ("set", "project"):
+            kind, title = first["kind"], first["label"] or first["ref"]
+        elif len(g) == 1:
+            kind, title = "exhibit", first["label"] or first["ref"]
+        else:
+            kind, title = "selection", None
+        expires = min(t["expires_at"] for t in g)
+        left = -(-int((datetime.strptime(expires, "%Y-%m-%d %H:%M:%S") - now).total_seconds()) // 86400)
+        out.append({"id": f"op-{first['id']}", "ids": [t["id"] for t in g], "kind": kind, "title": title, "project": first["project"],
+                    "project_title": ptitle.get(first["project"]) or (first["label"] if kind == "project" else None),
+                    "sets": sets, "slides": len(eids), "trashed_at": first["trashed_at"], "trashed_by": first["trashed_by"],
+                    "expires_at": expires, "days_left": max(0, left), "previews": [p for p in (_preview(store, e) for e in eids[:4]) if p]})
+    out.sort(key=lambda o: (o["trashed_at"], o["ids"][0]), reverse=True)
+    n = store.db.execute("SELECT count(*), coalesce(sum(json_array_length(exhibits)), 0) FROM trash WHERE state = 'trashed'").fetchone()
+    return {"ops": out[:limit], "operations": len(out), "entries": n[0], "slides": n[1], "days": DAYS}
+
+
+def op_slides(store: Store, ids, limit: int = 1000) -> dict:
+    """The slides of trash entries (an operation's ids): trash id, slide id, title, slug, original set, version, preview.
+    `own_entry` says whether the slide can be restored on its own (one entry per slide) or only with its set/project."""
+    ids = [int(i) for i in (ids if isinstance(ids, (list, tuple)) else str(ids).split(",")) if str(i).strip()]
+    out = []
+    for tid in ids:
+        t = store.db.execute("SELECT * FROM trash WHERE id = ?", (tid,)).fetchone()
+        if t is None:
+            continue
+        eids = json.loads(t["exhibits"])
+        for eid in eids:
+            if len(out) >= limit:
+                break
+            e = store.db.execute("SELECT e.id, e.title, e.slug, e.current_version, s.title set_title FROM exhibit e "
+                                 "LEFT JOIN exhibit_set s ON s.id = e.set_id WHERE e.id = ?", (eid,)).fetchone()
+            if e is None:
+                continue
+            slug = e["slug"].rsplit(f"--{eid}", 1)[0] if t["kind"] == "exhibit" else e["slug"]
+            out.append({"trash_id": tid, "exhibit_id": eid, "title": e["title"] or slug, "slug": slug, "version": e["current_version"],
+                        "set": e["set_title"] if t["kind"] != "exhibit" else None, "own_entry": t["kind"] == "exhibit",
+                        "preview": _preview(store, eid)})
+    return {"slides": out, "truncated": len(out) >= limit}
+
+
+def restore_many(store: Store, ids, actor: str = "cli") -> dict:
+    """Restore several trash entries (one operation or a selection); every entry is its own transaction, failures are
+    reported and the rest goes on."""
+    done, failed = [], []
+    for i in (ids if isinstance(ids, (list, tuple)) else [ids]):
+        try:
+            done.append(restore(store, i, actor))
+        except (LookupError, ValueError, PermissionError) as e:
+            failed.append({"id": i, "error": str(e.args[0]) if e.args else str(e)})
+    return {"restored": len(done), "results": done, "failed": failed}
 
 
 # ------------------------------------------------------------------ move
@@ -449,6 +562,8 @@ def move_project(store: Store, project: str, to_project: str, actor: str = "cli"
             store.db.execute("UPDATE exhibit_sequence SET project = ?, name = ? WHERE id = ?", (to, name, q["id"]))
         store.db.execute("UPDATE exhibit_deck SET project = ? WHERE project = ?", (to, p))
         store.db.execute("UPDATE review SET project = ? WHERE project = ?", (to, p))
+        from fundus import project_data
+        project_data.move_project(store, p, to)          # its data moves along
         store.db.execute("DELETE FROM project WHERE slug = ?", (p,))
         store.log("project", p, "move", {"into": to, "sets": moved})
     return {"merged": p, "into": to, "sets": moved}

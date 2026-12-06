@@ -36,8 +36,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 
+import fundus.log
 from fundus import config as _config
 from fundus.store import Store
+
+log = fundus.log.get(__name__)
 
 # project, region, key file and model list come from fundus.config (vertex_project, vertex_location, vertex_key_file,
 # vertex_models; env FUNDUS_VERTEX_* or the older FUNDUS_GCP_PROJECT / FUNDUS_GEMINI_LOCATION / FUNDUS_REVIEW_KEY /
@@ -46,6 +49,9 @@ _VX = _config.vertex_settings()
 PROJECT = _VX["project"]
 LOCATION = _VX["location"]
 KEY_FILE = _VX["key_file"]
+ENABLED = _VX["enabled"]        # vertex_enabled: Gemini reviews switched on at all
+AUTH = _VX["auth"]              # auto | service_account | api_key | gcloud
+API_BACKEND = _VX["api_backend"]   # where an API key goes: gemini (AI Studio) | vertex (Vertex AI express)
 
 # (id, label, note) – strongest first; all answered a test call on 25.10.2026 (global endpoint)
 MODELS = [
@@ -54,11 +60,12 @@ MODELS = [
     ("gemini-3.8-flash", "Gemini 3.8 Flash", "schnell und günstig, für grosse Decks"),
     ("gemini-3.5-flash", "Gemini 3.5 Flash", "älteres Flash-Modell"),
 ]
+BUILTIN_MODELS = list(MODELS)
 if _VX["models"]:
     MODELS = [(i, lbl, "") for i, lbl in _VX["models"]]
 DEFAULT = MODELS[0][0]
 
-WORKERS = 4                     # slides checked in parallel
+WORKERS = _VX["workers"]        # slides checked in parallel (vertex_workers)
 SOURCE_CHARS = 40000            # per source in the prompt
 SOURCES_CHARS = 160000          # all sources of one slide
 FETCH_BYTES = 30_000_000
@@ -72,12 +79,32 @@ FOCUS_TEXT = {"sources": "Sources: is every source the named publication in the 
               "language": "Language: clarity, spelling, terminology, consistent notation."}
 
 
+def reload() -> None:
+    """Re-read the Vertex/Gemini settings (after the portal's administration saved them) – the running server picks up
+    project, location, key file, sign-in, models and workers without a restart."""
+    global _VX, PROJECT, LOCATION, KEY_FILE, AUTH, API_BACKEND, MODELS, DEFAULT, WORKERS, ENABLED
+    _VX = _config.vertex_settings()
+    PROJECT, LOCATION, KEY_FILE = _VX["project"], _VX["location"], _VX["key_file"]
+    AUTH, API_BACKEND, WORKERS, ENABLED = _VX["auth"], _VX["api_backend"], _VX["workers"], _VX["enabled"]
+    MODELS = [(i, lbl, "") for i, lbl in _VX["models"]] if _VX["models"] else list(BUILTIN_MODELS)
+    DEFAULT = MODELS[0][0]
+    with _tok_lock:
+        _tok["value"], _tok["exp"] = None, 0.0
+
+
+def api_key() -> str | None:
+    """The Gemini API key (vertex_api_key: env FUNDUS_GEMINI_API_KEY or secrets.json) – used only as a request header."""
+    return _config.vertex_settings().get("api_key") or None
+
+
 def models() -> dict:
-    return {"default": DEFAULT, "location": LOCATION,
+    return {"enabled": ENABLED, "default": DEFAULT, "location": LOCATION,
             "models": [{"id": i, "label": l, "note": n} for i, l, n in MODELS]}
 
 
 def check_model(model: str | None) -> str:
+    if not ENABLED:
+        raise ValueError("Gemini is switched off in this Fundus (vertex_enabled = false; portal: Verwaltung → Gemini)")
     m = (model or DEFAULT).strip()
     if m not in {i for i, _, _ in MODELS}:
         raise ValueError(f"unknown Gemini model '{m}'; available: {', '.join(i for i, _, _ in MODELS)}")
@@ -139,16 +166,30 @@ def _sa_file(path: str | None) -> bool:
         return False
 
 
-def credentials() -> tuple[str, str | None]:
-    """Which credentials a Vertex call uses, without reading secrets aloud: ('service_account', path) for the configured
-    key file (vertex_key_file, default <user config dir>/fundus-review-sa.json) or a service-account file in
-    GOOGLE_APPLICATION_CREDENTIALS; else ('gcloud', None) – Application Default Credentials (`gcloud auth
-    application-default login`) or the gcloud user login."""
+def _service_account() -> str | None:
     if os.path.isfile(KEY_FILE):
-        return "service_account", KEY_FILE
+        return KEY_FILE
     adc = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
-    if _sa_file(adc):
-        return "service_account", adc
+    return adc if _sa_file(adc) else None
+
+
+def credentials() -> tuple[str, str | None]:
+    """Which credentials a Gemini call uses, without reading secrets aloud: ('service_account', path) for the configured
+    key file (vertex_key_file, default <user config dir>/fundus-review-sa.json) or a service-account file in
+    GOOGLE_APPLICATION_CREDENTIALS; ('api_key', None) for a Gemini API key (vertex_api_key); else ('gcloud', None) –
+    Application Default Credentials (`gcloud auth application-default login`) or the gcloud user login. vertex_auth
+    fixes one kind; 'auto' takes them in this order."""
+    if AUTH == "service_account":
+        return "service_account", _service_account() or KEY_FILE
+    if AUTH == "api_key":
+        return "api_key", None
+    if AUTH == "gcloud":
+        return "gcloud", None
+    sa = _service_account()
+    if sa:
+        return "service_account", sa
+    if api_key():
+        return "api_key", None
     return "gcloud", None
 
 
@@ -165,7 +206,11 @@ def _gcloud_token() -> str:
     raise RuntimeError(missing)
 
 
-def endpoint(model: str) -> str:
+def endpoint(model: str, kind: str | None = None) -> str:
+    if (kind or credentials()[0]) == "api_key":
+        if API_BACKEND == "vertex":    # Vertex AI express mode: no project in the path
+            return f"https://aiplatform.googleapis.com/v1/publishers/google/models/{model}:generateContent"
+        return f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     host = "aiplatform.googleapis.com" if LOCATION == "global" else f"{LOCATION}-aiplatform.googleapis.com"
     return f"https://{host}/v1/projects/{PROJECT}/locations/{LOCATION}/publishers/google/models/{model}:generateContent"
 
@@ -176,19 +221,25 @@ def check(model: str | None = None, call: bool = True) -> dict:
     import shutil
     vx = _config.vertex_settings(with_origin=True)
     kind, path = credentials()
-    rep = {"project": PROJECT, "location": LOCATION, "endpoint": endpoint(model or DEFAULT).split("/publishers/")[0],
+    rep = {"project": PROJECT, "location": LOCATION,
+           "endpoint": endpoint(model or DEFAULT, kind).split("/publishers/")[0].split("/models/")[0],
+           "auth": AUTH, "api_backend": API_BACKEND if kind == "api_key" else None,
            "credentials": kind, "key_file": _config.display_path(Path(path)) if path else None,
            "configured_key_file": _config.display_path(Path(KEY_FILE)), "gcloud": bool(shutil.which("gcloud")),
            "models": [i for i, _, _ in MODELS], "model": model or DEFAULT, "origin": vx["origin"],
            "config_file": str(_config.config_file() or "") or None, "checks": {}, "warnings": [], "ok": False}
-    if vx["origin"]["project"] == "default":
+    if vx["origin"]["project"] == "default" and kind != "api_key":
         rep["warnings"].append(f"vertex_project is not set – using the built-in default '{PROJECT}'; set your own Google Cloud "
                                "project id in the config file (vertex_project)")
     if kind == "gcloud" and not rep["gcloud"]:
         rep["warnings"].append("no service-account key and no gcloud CLI – install the Google Cloud CLI and run "
                                "`gcloud auth application-default login`, or place a service-account key and set vertex_key_file")
     try:
-        token()
+        if kind == "api_key":
+            if not api_key():
+                raise RuntimeError("no Gemini API key stored (vertex_api_key) – enter one in the portal: Verwaltung → Gemini")
+        else:
+            token()
         rep["checks"]["credentials"] = {"ok": True, "kind": kind}
     except Exception as e:     # noqa: BLE001 – a check reports everything
         rep["checks"]["credentials"] = {"ok": False, "error": f"{type(e).__name__}: {e}"[:300]}
@@ -204,7 +255,10 @@ def check(model: str | None = None, call: bool = True) -> dict:
     except Exception as e:     # noqa: BLE001
         msg = f"{type(e).__name__}: {e}"[:300]
         rep["checks"]["model"] = {"ok": False, "error": msg}
-        if "403" in msg:
+        if kind == "api_key" and ("400" in msg or "401" in msg or "403" in msg):
+            rep["warnings"].append("the API key was refused – check the key and where it belongs (Google AI Studio key → "
+                                   "backend gemini; Vertex AI express key → backend vertex)")
+        elif "403" in msg:
             rep["warnings"].append("403: Vertex AI API not enabled in the project, billing missing, or the account lacks "
                                    "roles/aiplatform.user")
         elif "404" in msg:
@@ -216,10 +270,12 @@ def check(model: str | None = None, call: bool = True) -> dict:
 
 def format_check(rep: dict) -> str:
     o = rep.get("origin", {})
-    lines = [f"Gemini on Vertex AI: project {rep['project']} [{o.get('project', '')}], location {rep['location']} "
+    lines = [f"Gemini: project {rep['project']} [{o.get('project', '')}], location {rep['location']} "
              f"[{o.get('location', '')}]",
              f"  config file:  {rep.get('config_file') or 'none (environment/defaults only)'}",
-             f"  credentials:  {rep['credentials']}" + (f" ({rep['key_file']})" if rep.get("key_file") else
+             f"  credentials:  {rep['credentials']}" + (f" (API key, backend {rep.get('api_backend')})"
+                                                         if rep['credentials'] == "api_key" else
+                                                         f" ({rep['key_file']})" if rep.get("key_file") else
                                                          f" (no key at {rep['configured_key_file']}; gcloud CLI "
                                                          f"{'found' if rep['gcloud'] else 'missing'})"),
              f"  model:        {rep['model']}  (available: {', '.join(rep['models'])})"]
@@ -245,9 +301,14 @@ def generate(model: str, parts: list, schema: dict, max_tokens: int = 16384, sea
         payload["tools"] = [{"googleSearch": {}}]
     body = json.dumps(payload).encode()
     last = None
+    kind = credentials()[0]
+    label = "Gemini API" if kind == "api_key" and API_BACKEND == "gemini" else "Vertex AI"
     for attempt in range(4):
-        req = urllib.request.Request(endpoint(model), data=body, headers={"Authorization": f"Bearer {token()}",
-                                                                          "Content-Type": "application/json"})
+        if kind == "api_key":       # header, never in the URL (URLs end up in logs)
+            auth = {"x-goog-api-key": api_key() or ""}
+        else:
+            auth = {"Authorization": f"Bearer {token()}"}
+        req = urllib.request.Request(endpoint(model, kind), data=body, headers={**auth, "Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
                 d = json.load(r)
@@ -262,7 +323,7 @@ def generate(model: str, parts: list, schema: dict, max_tokens: int = 16384, sea
             return json.loads(text), usage
         except urllib.error.HTTPError as e:
             msg = e.read().decode("utf-8", "replace")[:300]
-            last = RuntimeError(f"Vertex AI {e.code}: {msg}")
+            last = RuntimeError(f"{label} {e.code}: {msg}")
             if e.code == 401:
                 _tok["value"] = None
             if e.code not in (401, 429, 500, 502, 503, 504):
@@ -270,7 +331,7 @@ def generate(model: str, parts: list, schema: dict, max_tokens: int = 16384, sea
         except SearchLimit:
             raise
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
-            last = RuntimeError(f"Vertex AI: {e}")
+            last = RuntimeError(f"{label}: {e}")
         time.sleep(4 * 2 ** attempt)
     raise last
 
@@ -973,7 +1034,7 @@ def run_review(db_path, rid: int, retry: bool = False) -> dict:
             rep["error"] = str(e)[:300]
             _save(st, rid, rep, "failed")
         except Exception:
-            pass
+            log.warning("could not save the failed Gemini review report", exc_info=True)
         raise
     finally:
         st.close()
@@ -987,7 +1048,7 @@ def start(db_path, rid: int, retry: bool = False, daemon: bool = True) -> None:
         try:
             run_review(db_path, rid, retry=retry)
         except Exception:
-            pass   # state and error are in review.gemini_report
+            log.debug("Gemini review thread ended with an error (state in review.gemini_report)", exc_info=True)
     threading.Thread(target=go, daemon=daemon, name=f"gemini-{rid}").start()
 
 

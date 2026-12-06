@@ -376,6 +376,39 @@ def test_fundus_sources_in_the_file_become_linked_documents(store, projects_root
     assert dr == {"https://datareportal.com/r/digital-2024", "https://datareportal.com/r/digital-2019"}   # one document per URL
 
 
+def test_zotero_fields_and_locator_from_zrag_cite(store, projects_root):
+    """Slide sources written by `zrag cite` keep DOI, authors, journal, Zotero key and the place cited (page/timestamp)."""
+    import json as _j
+    old = store.document("Old paper", url="https://example.org/paper")
+    store.db.commit()
+    srcs = [{"title": "Design Thinking at Scale", "url": "", "publisher": "MIS Quarterly", "published": "2024",
+             "authors": ["Meier, Anna", {"last": "Roth", "first": "Ben"}], "doi": "10.25300/MISQ/2024/123",
+             "journal": "MIS Quarterly", "zotero_key": "ABCD1234", "locator": "12", "note": "Table 2"},
+            {"title": "Design Thinking at Scale", "doi": "https://doi.org/10.25300/MISQ/2024/123", "locator": "p. 15"},   # same paper, 2nd page
+            {"title": "Keynote", "url": "https://www.youtube.com/watch?v=xyz", "zotero_key": "VID00001", "locator": "03:15"},
+            {"title": "Old paper", "url": "https://example.org/paper", "doi": "10.1000/old", "authors": "Keller, C."},  # fills empty fields
+            {"title": "Book without URL", "zotero_key": "BOOK0001", "authors": "Weber, D.", "locator": "S. 40"}]
+    html = page("Scale").replace("<head>", '<head><script type="application/json" id="fundus-sources">' + _j.dumps(srcs) + "</script>", 1)
+    s = reg(store, write(projects_root, "Contoso/exhibits/zotero-1", html, png=png_bytes(rgb=(5, 55, 5))))
+    d = store.db.execute("SELECT * FROM document WHERE lower(doi) = lower('10.25300/MISQ/2024/123')").fetchall()
+    assert len(d) == 1 and d[0]["url"] == "https://doi.org/10.25300/MISQ/2024/123" and d[0]["authors"] == "Meier, Anna; Roth, Ben"
+    assert d[0]["journal"] == "MIS Quarterly" and d[0]["zotero_key"] == "ABCD1234" and d[0]["notes"] == "Table 2"
+    o = store.db.execute("SELECT doi, authors FROM document WHERE id = ?", (old,)).fetchone()
+    assert o["doi"] == "10.1000/old" and o["authors"] == "Keller, C."
+    book = store.db.execute("SELECT id, url FROM document WHERE zotero_key = 'BOOK0001'").fetchone()
+    assert book is not None and book["url"] is None
+    ev = {x["title"]: x for x in rv.slide_evidence(store, s["exhibit_id"])["sources"]}
+    assert ev["Design Thinking at Scale"]["locator"] == "S. 12; p. 15" and ev["Design Thinking at Scale"]["doi"] == "10.25300/MISQ/2024/123"
+    assert ev["Keynote"]["locator"] == "bei 03:15" and ev["Keynote"]["deep_url"].endswith("&t=195")
+    assert ev["Book without URL"]["locator"] == "S. 40" and ev["Book without URL"]["zotero_key"] == "BOOK0001"
+    shown = ex.get(store, s["exhibit_id"], include_internal=True)
+    assert any(l.get("locator") == "S. 12; p. 15" for l in shown["links"])
+    # a second render with the same sources creates nothing new
+    n = store.db.execute("SELECT count(*) FROM document").fetchone()[0]
+    reg(store, write(projects_root, "Contoso/exhibits/zotero-1", html.replace("Scale", "Scale 2"), png=png_bytes(rgb=(6, 56, 6))))
+    assert store.db.execute("SELECT count(*) FROM document").fetchone()[0] == n
+
+
 def test_slide_status_stages(store, projects_root):
     doc, obs = evidence(store)
     s = slides(store, projects_root, 2, refs=f"document:{doc}")

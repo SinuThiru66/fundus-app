@@ -206,7 +206,11 @@ def test_connect_register_then_second_machine(tmp_path, fake):
     assert fake.docs[f"cloud_directory/{cc.email_hash('alice@example.invalid')}"]["uid"] == r["uid"]
     # the recovery code unwraps the same identity
     ident = cc.unwrap(rec["wrapped_recovery"], cc.recovery_key(r["recovery_code"]))
-    assert ident["fingerprint"] == r["fingerprint"]
+    # … and with it the post-quantum keys (wrapped under the X25519 secret key, so the same recovery path works)
+    ident = cc.add_pq(ident, cloud.pq.unwrap_pq(rec["wrapped_pq"], ident["box_sk"]))
+    assert ident["fingerprint_pq"] == r["fingerprint"] and ident["fingerprint"] == r["fingerprint_classic"]
+    assert r["post_quantum"] and ident["kem_pk"] == rec["kem_pk"] and ident["dsa_pk"] == rec["dsa_pk"]
+    assert "kem_sk" not in json.dumps(rec, default=str) and "dsa_seed" not in json.dumps(rec, default=str)
     # second machine: same identity, no new recovery code
     r2 = cloud.connect(tmp_path / "m2" / "cloud", "alice@example.invalid", "ein langes Passwort 1")
     assert not r2["created"] and "recovery_code" not in r2 and r2["fingerprint"] == r["fingerprint"]
@@ -290,16 +294,19 @@ def test_key_change_holds_package_until_accepted(tmp_path, fake, pkg):
     ca = cloud.cloud_dir(sa)
     ident = json.loads((ca / "identity.json").read_text())
     new = cc.new_identity()
-    ident.update({k: new[k] for k in ("box_sk", "sign_seed", "box_pk", "sign_pk", "fingerprint")})
+    ident.update({k: new[k] for k in ("box_sk", "sign_seed", "box_pk", "sign_pk", "fingerprint", "kem_sk", "kem_pk", "dsa_seed",
+                                      "dsa_pk", "fingerprint_pq")})
     cc.write_private(ca / "identity.json", ident)
     key = f"cloud_directory/{cc.email_hash('a@example.invalid')}"
-    fake.docs[key].update({k: new[k] for k in ("box_pk", "sign_pk", "fingerprint")})
+    pqr = cloud._pq_record(ident, ident["uid"])
+    fake.docs[key].update({**{k: new[k] for k in ("box_pk", "sign_pk", "fingerprint")},
+                           **{k: pqr[k] for k in ("kem_pk", "dsa_pk", "pq_binding", "fingerprint_pq")}})
     cloud.share(sa, ["exhibit:1"], ["b@example.invalid"])
     out = cloud.poll(sb)
     assert out["received"] == [] and len(out["held"]) == 1 and "geändert" in out["held"][0]["warning"]
     assert not pkg.received
     c = cloud.contacts(cloud.cloud_dir(sb))["contacts"][0]
-    assert c["key_changed"] and c["new_fingerprint"] == new["fingerprint"]
+    assert c["key_changed"] and c["new_fingerprint"] == new["fingerprint_pq"]
     with pytest.raises(ValueError):
         cloud.set_contact(cloud.cloud_dir(sb), "a@example.invalid", "confirm")
     # sending to a contact whose key changed is refused too

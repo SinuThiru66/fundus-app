@@ -195,7 +195,8 @@ export function slidePanel(exhibitId, ctx, onChange, onShapes) {
       el('span.label', 'Quellen'),
       srcs.length ? el('ul.rv-src', srcs.map((s) => el('li',
         el('div.rv-src__head', s.url ? el('a', { href: s.url, target: '_blank', rel: 'noopener' }, s.title || s.url) : el('span', s.title ?? `Quelle ${s.id}`), stageBadge(s.verification)),
-        el('span.small.muted', [s.publisher, s.published].filter(Boolean).join(' · ') || ' '),
+        el('span.small.muted', [s.authors, s.journal, s.publisher, s.published].filter(Boolean).join(' · ') || ' '),
+        s.locator || s.doi ? el('span.small', [s.locator ? `Fundstelle: ${s.locator}` : null, s.doi ? `DOI ${s.doi}` : null, s.zotero_key ? `Zotero ${s.zotero_key}` : null].filter(Boolean).join(' · ')) : null,
         s.link ? el('span.small', { class: s.link.ok ? 'small muted' : 'small rv-src__bad' }, s.link.ok ? `Link erreichbar, geprüft ${fmt.date(s.link.checked_at.replace(' ', 'T'))}` : `Link nicht erreichbar (${s.link.status ?? s.link.error ?? 'Fehler'})`) : null,
         s.verification?.source && s.verification.source.stage !== 'unchecked' ? el('span.small', { class: s.verification.source.stage === 'disputed' ? 'small rv-src__bad' : 'small muted' },
           s.verification.source.stage === 'disputed' ? `Quelle selbst als nicht echt gemeldet: ${arr(s.verification.source.wrong).map((x) => x.reviewer).join(', ')}`
@@ -262,12 +263,15 @@ export function openReviewDialog(opts) {
     }));
     const model = el('select.input.rv-model', { id: 'rv-model', 'aria-label': 'Gemini-Modell' }, el('option', { value: '' }, 'Modell wird geladen …'));
     const modelNote = el('span.small.muted');
+    const offNote = el('p.small.rv-off', { hidden: true }, 'Gemini ist in diesem Fundus ausgeschaltet. Einschalten und API-Schlüssel hinterlegen: ',
+      el('a', { href: '#verwaltung?t=gemini' }, 'Verwaltung → Gemini'), '.');
     api('/api/reviews/models').then((d) => {
+      if (d.enabled === false) { gem.checked = false; gem.disabled = true; model.disabled = true; offNote.hidden = false; }
       model.replaceChildren(...arr(d.models).map((m) => el('option', { value: m.id, selected: m.id === d.default }, m.label)));
       const note = () => { modelNote.textContent = arr(d.models).find((m) => m.id === model.value)?.note ?? ''; };
       model.addEventListener('change', note); note();
     }).catch(() => model.replaceChildren(el('option', { value: '' }, 'Standardmodell')));
-    const gemBox = el('fieldset.rv-sec', el('legend', el('label.rv-check', { for: 'rv-gemini' }, gem, 'Gemini auf Vertex AI')),
+    const gemBox = el('fieldset.rv-sec', el('legend', el('label.rv-check', { for: 'rv-gemini' }, gem, 'Gemini')), offNote,
       el('p.small.muted', 'Ohne Link, nichts wird veröffentlicht. Gemini prüft Folien, Zahlen und Quellen gleich nach dem Start; die Spark gibt ihm die Quelltexte mit. Rechne mit 20–60 Sekunden je Folie.'),
       el('label.rv-inline', { for: 'rv-model' }, 'Modell', model), modelNote,
       el('span.label', 'Schwerpunkte'), chips);

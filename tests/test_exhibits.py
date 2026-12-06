@@ -889,19 +889,19 @@ def test_gallery_shape_with_sets_and_post_with_set(store, projects):
                      "headers": []}
             return asyncio.run(m.exhibit_api(Request(scope)))
         d = json.loads(call().body)
-        assert set(d) == {"policy", "project_sort", "projects"}
+        assert set(d) == {"policy", "project_sort", "project_pins", "set_favorites", "projects", "modules", "evidence_count"}
         h = next(p for p in d["projects"] if p["project"] == "northwind")
         assert set(h) == {"project", "title", "sharing", "exhibits", "versions", "decks", "internal", "released", "updated_at", "created_at", "sets",
-                          "archived", "favorites"}
+                          "archived", "favorites", "datasets"}
         assert h["exhibits"] == 2 and [s["slug"] for s in h["sets"]] == ["main", "board"]
         s0 = h["sets"][1]
         assert set(s0) == {"id", "slug", "title", "sharing", "is_default", "exhibits", "versions", "folders", "updated_at", "archived",
-                          "favorites"}
+                          "favorites", "created_at"}
         assert s0 == {**s0, "id": board["id"], "title": "Board", "sharing": None, "is_default": False, "exhibits": 1,
                       "folders": ["board"]}
         assert h["sets"][0]["is_default"] is True and h["sets"][0]["folders"] == [""]
         g = json.loads(call("project=northwind").body)
-        assert set(g) == {"policy", "project", "title", "sharing", "sets", "sequences", "set", "exhibits", "decks"}
+        assert set(g) == {"policy", "project", "title", "sharing", "sets", "sequences", "set", "exhibits", "decks", "datasets"}
         assert g["set"] is None and len(g["exhibits"]) == 2 and all("set_id" in e for e in g["exhibits"])
         assert {dk["deck"]: dk["set_id"] for dk in g["decks"]} == {"deck": h["sets"][0]["id"], "board/deck": board["id"]}
         assert set(g["decks"][0]) == {"deck", "set_id", "updated_at", "slides"}

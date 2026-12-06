@@ -6,7 +6,7 @@
  * Daten: GET /api/datasets/catalog, /api/datasets/<id>; Einzelheiten in daten-katalog.js, daten-abdeckung.js,
  * daten-archiv.js, daten-detail.js, gemeinsame Bausteine in daten-lib.js.
  */
-import { el, pageHead, segmented } from '../lib/dom.js';
+import { el, segmented } from '../lib/dom.js';
 import { hp, uploadDialog } from './daten-lib.js';
 import * as katalog from './daten-katalog.js';
 import * as abdeckung from './daten-abdeckung.js';
@@ -35,9 +35,12 @@ export function render(root, ctx) {
   const tabs = segmented(TABS.map(({ value, label }) => ({ value, label })), tab.value,
     (v) => { location.hash = v === 'katalog' ? '#daten' : `#daten?tab=${v}`; }, 'Bereich');
   tabs.el.classList.add('dk-tabs');
-  root.append(pageHead({ title: tab.title, accent: tab.accent, lede: tab.lede, tools: [up] }), tabs.el);
+  // 0.3: Kopf eine Zeile (Titel, Reiter, Hochladen); der Einordnungssatz nur ausserhalb des Katalogs
+  root.append(el('div.bl-head.dk-head', el('h1', { title: tab.lede }, 'Datensätze'), tabs.el, el('span.bl-grow'), up));
+  if (tab.value !== 'katalog') root.append(el('p.small.muted.dk-lede', tab.lede));
+  root.closest('.main__inner')?.classList.add('main__inner--wide');
   const body = el('div.dk-body');
   root.append(body);
   tab.view.render(body, ctx, isAlive);
-  return () => { alive = false; };
+  return () => { alive = false; root.closest('.main__inner')?.classList.remove('main__inner--wide'); };
 }

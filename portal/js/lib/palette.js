@@ -1,0 +1,215 @@
+/**
+ * Befehlspalette ⌘K (0.3): ein Dialog (640 px) für alles, was man im Portal sucht.
+ * Gruppen: Projekte & Foliensätze (aus GET /api/exhibits, im Browser gefiltert), Folien (GET /api/slide-search),
+ * Belege (GET /api/evidence), Datensätze (GET /api/datasets?q=). Präfixe: „p:“ nur Projekte, „f:“ nur Folien, „b:“ nur
+ * Belege, „d:“ nur Datensätze; „#123“ öffnet Folie 123, „dataset:21“ den Datensatz, „observation:12“ (quote:, fact: …)
+ * den Beleg. ↑/↓ wählen, Enter öffnet, Esc schliesst; „Alle Treffer ›“ öffnet die volle Ansicht mit der Suche.
+ * Bindung: ⌘K immer, Strg+K ausserhalb von Eingabefeldern. window.fundusPalette() öffnet sie (Suchfeld der Seitenleiste).
+ */
+import { el } from './dom.js';
+import { openViewer } from '../views/viewer.js';
+
+const arr = (v) => (Array.isArray(v) ? v : []);
+const N = 5;
+const KIND = { observation: 'Zahl', fact: 'Fakt', quote: 'Zitat', study: 'Studie', practice: 'Praxis', forecast: 'Prognose' };
+const PREFIX = { p: 'projects', f: 'slides', b: 'evidence', d: 'datasets' };
+const GROUPS = [
+  { id: 'projects', title: 'Projekte & Foliensätze' },
+  { id: 'slides', title: 'Folien', all: (q) => `#suche?q=${encodeURIComponent(q)}` },
+  { id: 'evidence', title: 'Belege', all: (q) => `#belege?q=${encodeURIComponent(q)}` },
+  { id: 'datasets', title: 'Datensätze', all: (q) => `#daten?q=${encodeURIComponent(q)}` },
+];
+const nf = new Intl.NumberFormat('de-CH', { maximumFractionDigits: 2 });
+
+let overview = null;      // {at, data} – Projekte und Foliensätze
+async function projects() {
+  if (overview && Date.now() - overview.at < 60000) return overview.data;
+  const r = await fetch('/api/exhibits', { cache: 'no-store' });
+  const data = r.ok ? await r.json() : { projects: [] };
+  overview = { at: Date.now(), data };
+  return data;
+}
+async function getJSON(url, signal) {
+  const r = await fetch(url, { cache: 'no-store', signal });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+  return d;
+}
+
+/** Eingabe zerlegen: {only, q, jump} – jump: direkter Sprung (#123, dataset:21, quote:7). */
+export function parse(raw) {
+  const text = String(raw ?? '').trim();
+  const m = text.match(/^([pfbd]):\s*(.*)$/i);
+  const only = m ? PREFIX[m[1].toLowerCase()] : null;
+  const q = (m ? m[2] : text).trim();
+  let jump = null;
+  const slide = q.match(/^#(\d+)$/);
+  const ref = q.match(/^(dataset|observation|fact|quote|study|practice|forecast):(\d+)$/i);
+  if (slide) jump = { kind: 'slide', id: Number(slide[1]) };
+  else if (ref) jump = { kind: ref[1].toLowerCase(), id: Number(ref[2]) };
+  return { only, q, jump };
+}
+
+function matchProjects(data, q) {
+  const t = q.toLowerCase();
+  const out = [];
+  for (const p of arr(data.projects)) {
+    const name = p.title || p.project;
+    if (!t || `${name} ${p.project}`.toLowerCase().includes(t)) {
+      out.push({ title: name, meta: `${p.exhibits ?? 0} Folien${arr(p.sets).length > 1 ? ` · ${arr(p.sets).length} Foliensätze` : ''}`, tag: 'Projekt',
+        href: `#folien?p=${encodeURIComponent(p.project)}` });
+    }
+    for (const s of arr(p.sets)) {
+      if (t && arr(p.sets).length > 1 && `${s.title} ${s.slug}`.toLowerCase().includes(t)) {
+        out.push({ title: s.title || s.slug, meta: `${name} · ${s.exhibits ?? 0} Folien`, tag: 'Foliensatz',
+          href: `#folien?p=${encodeURIComponent(p.project)}&set=${s.id}` });
+      }
+    }
+  }
+  // Treffer am Wortanfang zuerst
+  return out.sort((a, b) => Number(!a.title.toLowerCase().startsWith(t)) - Number(!b.title.toLowerCase().startsWith(t)));
+}
+
+let dlg = null;
+export function open(initial = '') {
+  if (dlg?.open) { dlg.querySelector('input')?.select(); return; }
+  dlg?.remove();
+  const input = el('input.pal__input', { type: 'search', placeholder: 'Suchen: Projekte, Folien, Belege, Datensätze …', 'aria-label': 'Suchen', autocomplete: 'off',
+    spellcheck: 'false', role: 'combobox', 'aria-expanded': 'true', 'aria-controls': 'pal-list' });
+  const list = el('div.pal__list#pal-list', { role: 'listbox', 'aria-label': 'Treffer' });
+  const foot = el('div.pal__foot', el('span', el('kbd', '↑'), el('kbd', '↓'), ' wählen · ', el('kbd', '↵'), ' öffnen · ', el('kbd', 'Esc'), ' schliessen'),
+    el('span.pal__grow'), el('span', 'p: Projekte · f: Folien · b: Belege · d: Daten · #123 Folie'));
+  dlg = el('dialog.pal', { 'aria-label': 'Befehlspalette' }, el('div.pal__head', el('span.pal__icon', { 'aria-hidden': 'true' }, '⌕'), input), list, foot);
+  document.body.append(dlg);
+  const state = { items: [], sel: 0, groups: {}, q: '', ctrl: null, seq: 0 };
+
+  function draw() {
+    const nodes = [];
+    state.items = [];
+    const { only, q } = parse(input.value);
+    for (const g of GROUPS) {
+      if (only && only !== g.id) continue;
+      const res = state.groups[g.id];
+      if (!res) continue;
+      const items = arr(res.items);
+      if (!items.length && !res.loading && !res.error) continue;
+      const head = el('div.pal__ghead', el('span', g.title), res.loading ? el('span.pal__muted', ' · lädt …') : null,
+        res.error ? el('span.pal__muted', ` · ${res.error}`) : null,
+        (typeof res.total === 'string' || res.total > items.length) ? el('span.pal__muted', ` · ${res.total}`) : null, el('span.pal__grow'));
+      if (g.all && q) {
+        const all = el('a.pal__all', { href: g.all(q) }, 'Alle Treffer ›');
+        all.addEventListener('click', () => close());
+        head.append(all);
+      }
+      nodes.push(head);
+      for (const it of items) {
+        const i = state.items.length;
+        state.items.push(it);
+        const row = el('div.pal__item', { role: 'option', id: `pal-o${i}`, 'aria-selected': String(i === state.sel), data: { i: String(i) } },
+          it.thumb !== undefined ? (it.thumb ? el('img.pal__thumb', { src: it.thumb, alt: '', loading: 'lazy' }) : el('span.pal__thumb')) : el('span.pal__tag', it.tag ?? ''),
+          el('span.pal__main', el('span.pal__title', it.title), it.meta ? el('span.pal__meta', it.meta) : null),
+          it.right ? el('span.pal__right', it.right) : null);
+        row.addEventListener('mousemove', () => { if (state.sel !== i) { state.sel = i; mark(); } });
+        row.addEventListener('click', () => activate(it));
+        nodes.push(row);
+      }
+    }
+    if (!nodes.length) nodes.push(el('div.pal__empty', input.value.trim() ? 'Keine Treffer.' : 'Tippen zum Suchen.'));
+    list.replaceChildren(...nodes);
+    state.sel = Math.min(state.sel, Math.max(0, state.items.length - 1));
+    mark();
+  }
+  function mark() {
+    list.querySelectorAll('.pal__item').forEach((r) => r.setAttribute('aria-selected', String(Number(r.dataset.i) === state.sel)));
+    const cur = list.querySelector(`.pal__item[data-i="${state.sel}"]`);
+    cur?.scrollIntoView({ block: 'nearest' });
+    input.setAttribute('aria-activedescendant', cur ? cur.id : '');
+  }
+  function close() { if (dlg?.open) dlg.close(); }
+  function activate(it) {
+    if (!it) return;
+    close();
+    if (it.action) it.action();
+    else if (it.href) location.hash = it.href.replace(/^#/, '');
+  }
+
+  async function run() {
+    const seq = ++state.seq;
+    state.ctrl?.abort();
+    const ctrl = new AbortController();
+    state.ctrl = ctrl;
+    const { only, q, jump } = parse(input.value);
+    state.groups = {};
+    state.sel = 0;
+    if (jump) {
+      state.groups.projects = { items: [jumpItem(jump)] };
+      draw();
+      return;
+    }
+    const want = (g) => !only || only === g;
+    const set = (g, v) => { if (seq === state.seq) { state.groups[g] = v; draw(); } };
+    if (want('projects')) projects().then((d) => set('projects', { items: matchProjects(d, q).slice(0, only ? 20 : N) })).catch(() => {});
+    if (q.length < 2) { draw(); return; }
+    const lim = only ? 20 : N;
+    for (const g of ['slides', 'evidence', 'datasets']) if (want(g)) state.groups[g] = { loading: true, items: [] };
+    draw();
+    if (want('slides')) {
+      getJSON(`/api/slide-search?q=${encodeURIComponent(q)}&aspects=0&limit=${lim}`, ctrl.signal).then((r) => {
+        const slides = arr(r.slides);
+        set('slides', { total: r.count, items: slides.map((s, i) => ({ title: s.title || s.ref, meta: `${s.project}${s.set_title ? ` · ${s.set_title}` : ''}${s.year ? ` · ${s.year}` : ''}`,
+          thumb: s.preview_url ?? null, right: s.label ?? null,
+          action: () => openViewer(slides.map((x) => ({ png: x.png_url ?? x.preview_url, preview: x.preview_url, title: x.title, sub: x.ref, href: `#folien?p=${encodeURIComponent(x.project)}` })), i) })) });
+      }).catch((e) => { if (e.name !== 'AbortError') set('slides', { error: 'nicht erreichbar', items: [] }); });
+    }
+    if (want('evidence')) {
+      getJSON(`/api/evidence?q=${encodeURIComponent(q)}&limit=${lim}&facets=0`, ctrl.signal).then((r) => {
+        set('evidence', { total: r.capped ? `${r.total}+` : r.total, items: arr(r.items).map((it) => ({ tag: KIND[it.kind] ?? it.kind, title: it.label,
+          meta: [it.source?.publisher ?? it.source?.title, it.period, it.geo].filter(Boolean).join(' · '),
+          right: it.value != null ? `${nf.format(it.value)}${it.unit ? ` ${it.unit}` : ''}` : null,
+          href: `#belege?q=${encodeURIComponent(q)}&sel=${it.ref}` })) });
+      }).catch((e) => { if (e.name !== 'AbortError') set('evidence', { error: 'nicht erreichbar', items: [] }); });
+    }
+    if (want('datasets')) {
+      getJSON(`/api/datasets?q=${encodeURIComponent(q)}&limit=${lim}`, ctrl.signal).then((r) => {
+        set('datasets', { total: r.total, items: arr(r.datasets).map((d) => ({ tag: 'Daten', title: d.title,
+          meta: [d.ref, d.publisher, d.period].filter(Boolean).join(' · '), href: `#daten?i=${d.id}&q=${encodeURIComponent(q)}` })) });
+      }).catch((e) => { if (e.name !== 'AbortError') set('datasets', { error: 'nicht erreichbar', items: [] }); });
+    }
+  }
+  function jumpItem(j) {
+    if (j.kind === 'slide') {
+      return { tag: 'Folie', title: `Folie #${j.id} öffnen`, action: async () => {
+        try {
+          const s = await getJSON(`/api/exhibits/${j.id}`);
+          openViewer([{ png: s.urls?.png ?? s.urls?.preview, preview: s.urls?.preview, title: s.title, sub: `#${s.id} · ${s.project}/${s.slug}`,
+            href: `#folien?p=${encodeURIComponent(s.project)}` }]);
+        } catch (e) { window.alert?.(`Folie #${j.id}: ${e.message}`); }
+      } };
+    }
+    if (j.kind === 'dataset') return { tag: 'Daten', title: `dataset:${j.id} öffnen`, href: `#daten?d=${j.id}` };
+    return { tag: KIND[j.kind] ?? j.kind, title: `${j.kind}:${j.id} öffnen`, href: `#belege?sel=${j.kind}:${j.id}` };
+  }
+
+  let timer = null;
+  input.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(run, 220); });
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown') { e.preventDefault(); state.sel = Math.min(state.items.length - 1, state.sel + 1); mark(); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); state.sel = Math.max(0, state.sel - 1); mark(); }
+    else if (e.key === 'Enter') { e.preventDefault(); clearTimeout(timer); activate(state.items[state.sel]); }
+  });
+  dlg.addEventListener('click', (e) => { if (e.target === dlg) close(); });
+  const me = dlg;
+  me.addEventListener('close', () => { state.ctrl?.abort(); clearTimeout(timer); setTimeout(() => me.remove(), 0); });
+  input.value = initial;
+  dlg.showModal();
+  input.focus();
+  run();
+}
+
+window.fundusPalette = open;
+document.addEventListener('keydown', (e) => {
+  if (e.key?.toLowerCase() !== 'k' || e.altKey || e.shiftKey || !(e.metaKey || e.ctrlKey)) return;
+  if (e.ctrlKey && !e.metaKey && e.target.closest?.('input, textarea, select, [contenteditable]')) return;   // Strg+K im Feld bleibt dem Feld
+  e.preventDefault();
+  open();
+});

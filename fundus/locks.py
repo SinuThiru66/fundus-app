@@ -20,7 +20,7 @@ from fundus import exhibits as ex
 from fundus.store import Store
 
 UNLOCK_HINT = ("only Falk can unlock (portal, with confirmation); to work on it, copy it: "
-               "fundus_exhibit_copy(exhibit=…, to_set=…) or fundus_exhibit_copy(set=…, title=…, folder=…)")
+               "fundus_exhibit_manage(action='copy', refs=[exhibit], to=set) or fundus_exhibit_manage(action='copy', target='set', refs=[set], title=…, folder=…)")
 
 
 class Locked(PermissionError):
@@ -128,7 +128,7 @@ def guard_review(store: Store, eid: int, what: str) -> None:
         who = (f"Gemini" if r["gemini"] else "") + (" and " if r["gemini"] and r["people"] else "") + (r["people"] or "")
         parts.append(f"review #{r['review']} ({who}{', invitation until ' + r['until'][:10] if r['until'] else ''})")
     raise Locked(f"slide {_name(store, eid)} is under review: {'; '.join(parts)} – {what} refused until the review is done, "
-                 "the reviewer's assignment is withdrawn or the invitation expires; to work on it now, copy it (fundus_exhibit_copy)")
+                 "the reviewer's assignment is withdrawn or the invitation expires; to work on it now, copy it (fundus_exhibit_manage(action='copy'))")
 
 
 # ------------------------------------------------------------------ lock / unlock
@@ -191,6 +191,40 @@ def history(store: Store, project: str | None = None) -> list[dict]:
     return [{k: r[k] for k in ("id", "target", "target_id", "project", "slug", "note", "locked_by", "locked_at", "unlocked_by",
                                 "unlocked_at", "unlock_note") if r[k] is not None}
             for r in store.db.execute(q + " ORDER BY l.id DESC", args)]
+
+
+def listing(store: Store) -> list[dict]:
+    """Active locks with what the portal shows (#lebenszyklus, tab Gesperrt): target, id, title, slug (typed back to
+    unlock), project with title, set, slide count (set) or version (slide), who/when/note, a preview."""
+    out = []
+    ptitle = {r["slug"]: r["title"] for r in store.db.execute("SELECT slug, title FROM project")}
+    for r in store.db.execute("SELECT * FROM exhibit_lock WHERE unlocked_at IS NULL ORDER BY locked_at DESC, id DESC"):
+        base = {"lock": r["id"], "target": r["target"], "target_id": r["target_id"], "locked_at": r["locked_at"],
+                "locked_by": r["locked_by"], "note": r["note"]}
+        if r["target"] == "set":
+            s = store.db.execute("SELECT * FROM exhibit_set WHERE id = ?", (r["target_id"],)).fetchone()
+            if s is None or s["project"] == ex.TRASH_PROJECT:
+                continue
+            n = store.db.execute("SELECT count(*) FROM exhibit WHERE set_id = ?", (s["id"],)).fetchone()[0]
+            first = store.db.execute("SELECT id FROM exhibit WHERE set_id = ? ORDER BY slug LIMIT 1", (s["id"],)).fetchone()
+            out.append({**base, "title": s["title"] or s["slug"], "slug": s["slug"], "project": s["project"],
+                        "project_title": ptitle.get(s["project"]), "set_id": s["id"], "set": s["title"] or s["slug"], "slides": n,
+                        "preview": _preview(store, first["id"]) if first else None})
+        else:
+            e = store.db.execute("SELECT e.*, s.title set_title, s.slug set_slug FROM exhibit e LEFT JOIN exhibit_set s ON s.id = e.set_id "
+                                 "WHERE e.id = ?", (r["target_id"],)).fetchone()
+            if e is None or e["project"] == ex.TRASH_PROJECT:
+                continue
+            out.append({**base, "title": e["title"] or e["slug"], "slug": e["slug"], "project": e["project"],
+                        "project_title": ptitle.get(e["project"]), "set_id": e["set_id"], "set": e["set_title"] or e["set_slug"],
+                        "version": e["current_version"], "slides": 1, "preview": _preview(store, e["id"])})
+    return out
+
+
+def _preview(store: Store, eid: int) -> str | None:
+    v = store.db.execute("SELECT e.project, e.visibility, v.png_sha FROM exhibit e JOIN exhibit_version v ON v.exhibit_id = e.id "
+                         "AND v.n = e.current_version WHERE e.id = ?", (eid,)).fetchone()
+    return ex.url(v["png_sha"], "preview.png", v["project"], v["visibility"] == "internal") if v else None
 
 
 # ------------------------------------------------------------------ copies (unlocked)

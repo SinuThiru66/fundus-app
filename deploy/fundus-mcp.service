@@ -2,13 +2,21 @@
 Description=Fundus MCP server (evidence archive, streamable-http, Tailnet only 127.0.0.1:8010)
 After=network-online.target tailscaled.service
 Wants=network-online.target
+# never give up restarting (before 0.3 a boot without the Tailscale address ended in a start limit)
+StartLimitIntervalSec=0
 
 [Service]
 WorkingDirectory=%h/Projects/Software/Fundus
 ExecStart=%h/Projects/Software/Fundus/.venv/bin/python -m fundus.mcp_server --host 127.0.0.1 --port 8010
-# The Tailscale IP may not exist right after boot -> retry
+# The server waits up to FUNDUS_BIND_WAIT seconds for the Tailscale address (and for the old process to free the port)
+Environment=FUNDUS_BIND_WAIT=120
+# Open MCP streams are cut after FUNDUS_GRACEFUL_SECONDS on stop; the process then exits by itself
+Environment=FUNDUS_GRACEFUL_SECONDS=5
 Restart=on-failure
-RestartSec=10
+RestartSec=5
+# SIGTERM → graceful stop (≤ 5 s) → exit; SIGKILL only if that ever hangs
+TimeoutStopSec=20
+KillMode=mixed
 
 [Install]
 WantedBy=default.target

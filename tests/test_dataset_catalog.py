@@ -63,11 +63,16 @@ def test_usage_log_and_derived_numbers(store, tmp_path):
     m.configure(store.path)
     r = ds.add(store, [_csv(tmp_path, "a.csv", "k,v\n1,2\n")], title="Nutzung Test")
     ref = r["ref"]
-    json.loads(m.fundus_dataset(ref))
-    json.loads(m.fundus_dataset(ref, action="preview"))
-    json.loads(m.fundus_dataset(ref, action="query", sql="SELECT * FROM t"))
+    json.loads(m.fundus_dataset(ref))                       # a direct import (other process) does not count (0.3)
     json.loads(m.fundus_dataset_search("Nutzung"))
+    assert m._store().db.execute("SELECT count(*) FROM dataset_use").fetchone()[0] == 0
+    with m.mcp_call("mcp:Test-Session"):                    # calls through the MCP transport do
+        json.loads(m.fundus_dataset(ref))
+        json.loads(m.fundus_dataset(ref, action="preview"))
+        json.loads(m.fundus_dataset(ref, action="query", sql="SELECT * FROM t"))
+        json.loads(m.fundus_dataset_search("Nutzung"))
     tools = [t for (t,) in m._store().db.execute("SELECT tool FROM dataset_use ORDER BY id")]
+    assert {a for (a,) in m._store().db.execute("SELECT DISTINCT actor FROM dataset_use")} == {"mcp:Test-Session"}
     assert tools == ["show", "preview", "query", "search_hit"]
     st = m._store()
     st.db.execute("INSERT INTO dataset_use(ts, dataset_id, version, tool) VALUES ('2020-01-01 00:00:00', ?, 1, 'show')", (r["dataset"],))
@@ -260,7 +265,7 @@ def test_catalog_shape_and_facets(store, tmp_path):
     assert st["datasets"] == 2 and st["tables"] == 3 and st["internal"] == 2 and st["bytes_parquet"] > 0   # B inherits internal
     assert set(st["fixity"]) == {"ok", "failed", "unchecked", "oldest_verified", "failures"} and st["orphans"]["list"] == []
     f = c["facets"]
-    assert set(f) == {"project", "industry", "topic", "region", "publisher_group", "frequency", "visibility", "lifecycle", "holding",
+    assert set(f) == {"project", "industry", "topic", "region", "publisher_group", "frequency", "visibility", "lifecycle", "holding", "origin",
                       "kind", "jurisdiction", "act_type", "size", "status"}
     assert {"value": "northwind", "label": "Northwind KI", "count": 1} in f["project"]
     assert f["topic"][0]["value"] == "ai-adoption" and f["kind"] == [{"value": "data", "label": "Daten", "count": 2}]
@@ -319,3 +324,34 @@ def test_period_years_and_size_class():
     assert cat.period_years("2009-H1 – 2026-H1") == (2009, 2026)
     assert cat.period_years("2025") == (2025, 2025) and cat.period_years("Q3") == (None, None)
     assert cat.size_class(5) == "lt10mb" and cat.size_class(50 * 1024 ** 2) == "lt100mb" and cat.size_class(2 * 1024 ** 3) == "ge1gb"
+
+
+def test_slim_catalog_list(store, tmp_path, monkeypatch):
+    """GET /api/datasets/catalog?slim=1 (portal table #daten): list fields only, research use counts, the configured model;
+    usage counts may be reused for a while (no full scan of dataset_use per call)."""
+    from test_reviews import call
+    a = ds.add(store, [_two_tables(tmp_path)], title="Schlank A", publisher="Eurostat", description="x" * 600)
+    m.configure(store.path)
+    code, full = call(m, m.datasets_api, path="/api/datasets/catalog")
+    code, c = call(m, m.datasets_api, query=b"slim=1", path="/api/datasets/catalog")
+    assert code == 200 and c["slim"] is True and set(c) >= {"stats", "facets", "datasets", "model"}
+    d = c["datasets"][0]
+    assert d["ref"] == a["ref"] and d["slug"] and d["title"] == "Schlank A" and "summary_en" not in d and "formats" not in d
+    assert len(d.get("summary", "")) <= 240 and set(d) <= set(cat.SLIM_KEYS)
+    assert "failures" not in c["stats"]["fixity"] and "list" not in c["stats"]["orphans"]
+    assert c["facets"] == full["facets"] and c["stats"]["datasets"] == full["stats"]["datasets"]
+    calls = []
+    real = cat._usage_counts
+    monkeypatch.setattr(cat, "_usage_counts", lambda st: calls.append(1) or real(st))
+    cat._usage_cache.clear()
+    cat.catalog(store, slim_list=True)
+    cat.catalog(store, slim_list=True)
+    assert len(calls) == 1                                   # the second slim list reuses the usage counts
+    cat.catalog(store)
+    assert len(calls) == 2                                   # the full catalog always counts afresh
+    assert cat.research_counts(store) == {}
+    store.db.execute("INSERT INTO research_evidence(owner_kind, owner_id, kind, ref, created_at) VALUES ('finding', 7, 'dataset', ?, '2026-12-03')",
+                     (a["ref"],))
+    store.db.commit()
+    assert cat.research_counts(store) == {a["dataset"]: 1}
+    assert cat.catalog(store, slim_list=True)["datasets"][0]["research_n"] == 1

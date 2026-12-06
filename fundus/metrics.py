@@ -334,8 +334,11 @@ def _activity(st: Store, today: dt.date) -> dict:
         row[cls] += n
     usage = _rows(st, "SELECT day, tool, calls FROM usage WHERE day >= ? ORDER BY day", since) \
         if q("SELECT 1 FROM sqlite_master WHERE name = 'usage'").fetchone() else []
-    usage_days, tools = {}, {}
+    usage_days, tools, views = {}, {}, {}
     for u in usage:
+        if u["tool"].startswith("portal:"):          # portal views (POST /api/usage, 0.3) are not tool calls
+            views[u["tool"][7:]] = views.get(u["tool"][7:], 0) + u["calls"]
+            continue
         usage_days[u["day"]] = usage_days.get(u["day"], 0) + u["calls"]
         tools[u["tool"]] = tools.get(u["tool"], 0) + u["calls"]
     week = (today - dt.timedelta(days=6)).isoformat()
@@ -343,12 +346,13 @@ def _activity(st: Store, today: dt.date) -> dict:
         "days": [days[k] for k in sorted(days)],
         "toolCallsByDay": [{"date": k, "calls": usage_days[k]} for k in sorted(usage_days)],
         "toolCalls30d": sorted(({"tool": k, "calls": v} for k, v in tools.items()), key=lambda x: -x["calls"]),
-        "sessionWrites7d": q("SELECT count(*) FROM changelog WHERE ts >= ? AND actor = 'mcp' AND action IN ('insert', 'update', 'verify', 'resolve', 'check')",
+        "portalViews30d": sorted(({"view": k, "views": v} for k, v in views.items()), key=lambda x: -x["views"]),
+        "sessionWrites7d": q("SELECT count(*) FROM changelog WHERE ts >= ? AND (actor = 'mcp' OR actor LIKE 'mcp:%') AND action IN ('insert', 'update', 'verify', 'resolve', 'check')",
                              (week,)).fetchone()[0],
-        "sessionInserts30d": q("SELECT count(*) FROM changelog WHERE ts >= ? AND actor = 'mcp' AND action = 'insert'",
+        "sessionInserts30d": q("SELECT count(*) FROM changelog WHERE ts >= ? AND (actor = 'mcp' OR actor LIKE 'mcp:%') AND action = 'insert'",
                                (since,)).fetchone()[0],
         "lastImport": q("SELECT max(ts) FROM changelog WHERE actor LIKE 'importer:%'").fetchone()[0],
-        "lastSessionWrite": q("SELECT max(ts) FROM changelog WHERE actor = 'mcp'").fetchone()[0],
+        "lastSessionWrite": q("SELECT max(ts) FROM changelog WHERE actor = 'mcp' OR actor LIKE 'mcp:%'").fetchone()[0],
     }
 
     return activity

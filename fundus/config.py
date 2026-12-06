@@ -91,6 +91,26 @@ def data_dir() -> Path:
 _cache: dict = {}
 
 
+def writable_config_file() -> Path:
+    """The file the portal's administration writes: the active config file, else <data dir>/config.json."""
+    return config_file() or (data_dir() / "config.json")
+
+
+# Secrets (API keys) live apart from the config file: <user config dir>/secrets.json, mode 0600, next to the Vertex
+# service-account key – never in data/, never in a response of the server (the portal only learns whether one is set).
+SECRET_KEYS = ("llm_api_key", "vertex_api_key")
+
+
+def secrets_file() -> Path:
+    if os.environ.get("FUNDUS_SECRETS"):
+        return Path(os.environ["FUNDUS_SECRETS"]).expanduser()
+    return user_config_dir() / "secrets.json"
+
+
+def secrets() -> dict:
+    return _read_json(secrets_file())
+
+
 def config_file() -> Path | None:
     if os.environ.get("FUNDUS_CONFIG"):
         return Path(os.environ["FUNDUS_CONFIG"]).expanduser()
@@ -207,10 +227,16 @@ def allowed_hosts(host: str, port: int, probe_tailscale: bool = True) -> list[st
     return list(dict.fromkeys(out))
 
 
+ANNOUNCED_PUBLIC_URL = False
+
+
 def announce_server(host: str, port: int, data: Path | None = None) -> str:
     """Called at server start: decide the public URL (config/env, else the bind address), make it visible to this
     process and its children (scheduler jobs) and write server.json into the data folder of the server's database
     (`data`; a server on a test or scratch database never touches the real one). Returns the URL."""
+    global ANNOUNCED_PUBLIC_URL
+    if os.environ.get("FUNDUS_PUBLIC_URL") in (None, ""):
+        ANNOUNCED_PUBLIC_URL = True      # the env value below is ours, not the operator's (the administration may change it)
     url = (get("public_url", "FUNDUS_PUBLIC_URL") or url_for(host, port)).rstrip("/")
     os.environ["FUNDUS_PUBLIC_URL"] = url
     try:
@@ -262,6 +288,10 @@ LLM_DEFAULTS = {
     "llm_model_embed": "qwen3-embedding:8b",  # semantic search
     "llm_embed_dim": 1024,                    # stored dimension (Matryoshka cut; at most the model's own dimension)
     "llm_num_ctx": 262144,                    # Ollama context window; smaller on small machines (e.g. 32768)
+    "llm_embed_url": None,                    # own endpoint for embeddings (vLLM serves them on another port); default llm_url
+    "llm_no_think": False,                    # OpenAI-compatible: send chat_template_kwargs.enable_thinking = false (Qwen3 on vLLM)
+    "llm_priority": None,                     # OpenAI-compatible: request field "priority" (vLLM --scheduling-policy priority)
+    "llm_priority_interactive": None,         # the same for searches and questions someone waits for; empty = llm_priority
 }
 # environment variables per key, the first one set wins (the older FUNDUS_OLLAMA_URL, FUNDUS_EMBED_MODEL, FUNDUS_EMBED_DIM
 # and FUNDUS_PHOTO_MODEL keep working; FUNDUS_DATASET_MODEL / FUNDUS_ENTITY_MODEL still override the text model per feature)
@@ -275,6 +305,10 @@ LLM_ENV = {
     "llm_model_embed": ("FUNDUS_LLM_MODEL_EMBED", "FUNDUS_EMBED_MODEL"),
     "llm_embed_dim": ("FUNDUS_LLM_EMBED_DIM", "FUNDUS_EMBED_DIM"),
     "llm_num_ctx": ("FUNDUS_LLM_NUM_CTX",),
+    "llm_embed_url": ("FUNDUS_LLM_EMBED_URL",),
+    "llm_no_think": ("FUNDUS_LLM_NO_THINK",),
+    "llm_priority": ("FUNDUS_LLM_PRIORITY",),
+    "llm_priority_interactive": ("FUNDUS_LLM_PRIORITY_INTERACTIVE",),
 }
 
 VERTEX_DEFAULTS = {
@@ -282,12 +316,22 @@ VERTEX_DEFAULTS = {
     "vertex_location": "global",              # the newest Gemini models are served by the global endpoint only
     "vertex_key_file": None,                  # service-account key file; default <user config dir>/fundus-review-sa.json
     "vertex_models": None,                    # "id=Label;id=Label" or a list of ids – the first is the default model
+    "vertex_enabled": True,                   # off: no Gemini reviews (the portal hides the Gemini buttons)
+    "vertex_auth": "auto",                    # auto (service account → API key → gcloud) | service_account | api_key | gcloud
+    "vertex_api_key": None,                   # Gemini API key (secret; kept in secrets.json)
+    "vertex_api_backend": "gemini",           # where an API key is sent: gemini (Google AI Studio) | vertex (Vertex AI express)
+    "vertex_workers": 4,                      # slides checked in parallel by a Gemini review
 }
 VERTEX_ENV = {
     "vertex_project": ("FUNDUS_VERTEX_PROJECT", "FUNDUS_GCP_PROJECT"),
     "vertex_location": ("FUNDUS_VERTEX_LOCATION", "FUNDUS_GEMINI_LOCATION"),
     "vertex_key_file": ("FUNDUS_VERTEX_KEY_FILE", "FUNDUS_REVIEW_KEY"),
     "vertex_models": ("FUNDUS_VERTEX_MODELS", "FUNDUS_GEMINI_MODELS"),
+    "vertex_enabled": ("FUNDUS_GEMINI_ENABLED",),
+    "vertex_auth": ("FUNDUS_VERTEX_AUTH",),
+    "vertex_api_key": ("FUNDUS_GEMINI_API_KEY",),
+    "vertex_api_backend": ("FUNDUS_GEMINI_API_BACKEND",),
+    "vertex_workers": ("FUNDUS_GEMINI_WORKERS",),
 }
 
 
@@ -296,6 +340,10 @@ def _setting(key: str, envs: tuple, default):
     for e in envs:
         if os.environ.get(e) not in (None, ""):
             return os.environ[e], f"env:{e}"
+    if key in SECRET_KEYS:
+        v = secrets().get(key)
+        if v not in (None, ""):
+            return v, "secrets"
     v = load().get(key)
     if v not in (None, ""):
         return v, "config"
@@ -310,13 +358,15 @@ def _bool(v) -> bool:
 
 def llm_settings(with_origin: bool = False) -> dict:
     """The language-model wiring with the keys of LLM_DEFAULTS without the ``llm_`` prefix (enabled, url, api, api_key,
-    model_text, model_vision, model_embed, embed_dim, num_ctx). With ``with_origin`` also ``origin`` = {key: 'env:…' |
+    model_text, model_vision, model_embed, embed_dim, num_ctx, embed_url, no_think, priority, priority_interactive). With ``with_origin`` also ``origin`` = {key: 'env:…' | 'secrets' |
     'config' | 'default'}."""
     out, origin = {}, {}
     for key, default in LLM_DEFAULTS.items():
         out[key[4:]], origin[key[4:]] = _setting(key, LLM_ENV[key], default)
     out["enabled"] = _bool(out["enabled"])
     out["url"] = str(out["url"]).strip().rstrip("/")
+    out["embed_url"] = str(out["embed_url"]).strip().rstrip("/") if out["embed_url"] else out["url"]
+    out["no_think"] = _bool(out["no_think"])
     api = str(out["api"]).strip().lower()
     out["api"] = "openai" if api in ("openai", "openai-compatible", "openai_compatible", "v1") else "ollama"
     for k in ("embed_dim", "num_ctx"):
@@ -324,6 +374,11 @@ def llm_settings(with_origin: bool = False) -> dict:
             out[k] = int(out[k])
         except (TypeError, ValueError):
             out[k] = LLM_DEFAULTS["llm_" + k]
+    for k in ("priority", "priority_interactive"):
+        try:
+            out[k] = None if out[k] in (None, "") else int(out[k])
+        except (TypeError, ValueError):
+            out[k] = None
     if with_origin:
         out["origin"] = origin
     return out
@@ -346,6 +401,14 @@ def vertex_settings(with_origin: bool = False) -> dict:
     elif isinstance(m, list):
         m = [(str(x[0]), str(x[-1])) if isinstance(x, (list, tuple)) else (str(x).strip(), str(x).strip()) for x in m if x]
     out["models"] = m or None
+    out["enabled"] = _bool(out["enabled"])
+    auth = str(out["auth"] or "auto").strip().lower()
+    out["auth"] = auth if auth in ("auto", "service_account", "api_key", "gcloud") else "auto"
+    out["api_backend"] = "vertex" if str(out["api_backend"]).strip().lower() == "vertex" else "gemini"
+    try:
+        out["workers"] = max(1, min(16, int(out["workers"])))
+    except (TypeError, ValueError):
+        out["workers"] = VERTEX_DEFAULTS["vertex_workers"]
     if with_origin:
         out["origin"] = origin
     return out

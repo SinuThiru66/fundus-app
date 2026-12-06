@@ -155,7 +155,9 @@ def _group_aspects(question: str, slides: list[dict], chat=None, lang: str | Non
             chat.check_capacity()
         lines = [f"{s['id']} | {s['project']} | {s.get('title') or ''} | {(s.get('so_what') or '')[:220]}" for s in slides]
         out_lang = LANGS.get((lang or "").lower()[:2], "the language of the question")
-        ans = chat.complete(ASPECTS_SYSTEM, f"Output language: {out_lang}\n\nQuestion: {question}\n\nSlides:\n" + "\n".join(lines))
+        from fundus import llm as _llm
+        with _llm.interactive():      # part of a search someone waits for
+            ans = chat.complete(ASPECTS_SYSTEM, f"Output language: {out_lang}\n\nQuestion: {question}\n\nSlides:\n" + "\n".join(lines))
     except Exception as e:   # Ollama busy or down, bad JSON: the hits stay usable, just not grouped
         return [{"name": "Treffer", "summary": None, "slides": [s["id"] for s in slides]}], [], f"no aspects: {e}"[:200]
     known = {s["id"] for s in slides}

@@ -284,6 +284,7 @@ export function fullscreenToggle(target, cls = 'is-full') {
   };
   if (target.tagName === 'DIALOG') dialogKeys(target, onF); else target.addEventListener('keydown', onF);
   btn.addEventListener('click', toggle);
+  btn.toggle = toggle;    // direkt ins Vollbild (z. B. Klick auf eine Folie)
   /** Symbol oben rechts auf der Folie selbst (und Doppelklick auf das Bild) – dieselbe Umschaltung. */
   btn.corner = (stageEl, imgEl) => {
     const c = el('button.fs-corner', { type: 'button' });

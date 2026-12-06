@@ -171,7 +171,7 @@ def version_at(store: Store, ref, day: str, include_internal: bool = True, proje
     """Which version of a text was valid at a date (from the stored validity only – the text is not read)."""
     from fundus import datasets as ds
     d = ds._row(store, ref)
-    if not ds._visible(d, include_internal, project):
+    if not ds._visible(d, include_internal, project, store):
         raise PermissionError(f"dataset {ref} is internal; pass include_internal=true or its project")
     day = _day(day, "date")
     if not day:
@@ -304,6 +304,9 @@ headings, never invent dates, numbers or obligations.
 
 Given by the owner (trust it): {given}
 
+If the owner gave a "sketch" (rough notes on what this is, how it was made, what matters), treat it as guidance: weave its points into
+the summaries and keywords, keep its facts, never contradict it, and do not copy it verbatim.
+
 Versions of the text (Fassungen, newest first): {versions}
 
 Beginning of the text ({file}):
@@ -325,7 +328,7 @@ For industry, topic and region use ONLY these values (zero to three each):
 def prompt(store: Store, d, vocab: str) -> tuple[str, dict]:
     """The description prompt of a text and what went into it (for the annotation)."""
     inp = text_inputs(store, d)
-    given = {k: d[k] for k in ("title", "description", "identifier", "jurisdiction", "act_type", "issuer", "source_title",
+    given = {k: d[k] for k in ("title", "description", "sketch", "identifier", "jurisdiction", "act_type", "issuer", "source_title",
                                "publisher", "published", "url", "project") if d[k]}
     vs = [{k: v[k] for k in ("n", "version_label", "valid_from", "valid_to", "published_at") if v.get(k)}
           for v in versions(store, d, files=False)][:20]

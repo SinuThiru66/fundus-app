@@ -1,6 +1,6 @@
 /**
  * Favoriten (fundus/favorites.py): Stern an Kachel und Grossansicht, gemeinsam für #folien und #suche.
- * Sessions setzen ihn mit fundus_exhibit_favorite; die Liste aller Favoriten holt fundus_slides(['favorites']).
+ * Sessions setzen ihn mit fundus_exhibit_manage(action='favorite'); die Liste aller Favoriten holt fundus_slides(['favorites']).
  * Daten: POST /api/favorites {refs, on}.
  */
 import { el, icon } from '../lib/dom.js';

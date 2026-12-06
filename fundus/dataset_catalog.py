@@ -28,7 +28,7 @@ from fundus.store import Store, slug as _slug
 REAL_USES = ("show", "preview", "query", "path")          # counted as uses (uses_total, uses_30d, last_used, dormant)
 SEEN = ("search_hit", "ask_hit", "portal_view")            # reported separately as seen_30d
 LIFECYCLES = ("active", "superseded", "withdrawn")
-HOLDINGS = ("stored", "reference")
+HOLDINGS = ("stored", "reference", "evicted")   # evicted: computed from dataset.evicted_at (fundus.dataset_storage)
 DORMANT_DAYS = 90
 OWN_GROUP = "Eigene Daten (Jane Doe)"
 MANIFEST_MAX = 2000
@@ -41,7 +41,8 @@ LABELS = {
                   "irregular": "unregelmässig", "once": "einmalig", None: "ohne Rhythmus"},
     "visibility": {"public": "öffentlich", "internal": "intern"},
     "lifecycle": {"active": "aktiv", "superseded": "ersetzt", "withdrawn": "zurückgezogen"},
-    "holding": {"stored": "in Fundus gespeichert", "reference": "Referenz"},
+    "holding": {"stored": "in Fundus gespeichert", "reference": "Referenz", "evicted": "ausgelagert (anforderbar)"},
+    "origin": {"downloaded": "heruntergeladen", "derived": "abgeleitet", "own": "eigene Daten"},
     "kind": {"data": "Daten", "crosswalk": "Crosswalk", "text": "Text mit Fassungen"},
     "act_type": ACT_LABELS,
     "size": {"lt10mb": "< 10 MB", "lt100mb": "10–100 MB", "lt1gb": "100 MB – 1 GB", "ge1gb": "≥ 1 GB"},
@@ -86,13 +87,51 @@ def log_uses(store: Store, refs, tool: str, actor: str | None = None, project: s
         log_use(store, r, tool, actor=actor, project=project)
 
 
+NOISE_MIN_BURST = 3
+
+
+def usage_noise(store: Store, apply: bool = False, min_burst: int = NOISE_MIN_BURST) -> dict:
+    """Usage rows that were no use (0.3): 'show' rows by actor 'mcp' written in bursts – the same second, at least
+    `min_burst` different datasets – as the Research-Dashboard timer produced by importing fundus.mcp_server.fundus_dataset
+    in its own process (~20,000 rows a day until 0.3; a session opens datasets one call at a time). Dry run by default:
+    counts per day; apply=True deletes them (Falk decides; take a .backup first)."""
+    burst = ("SELECT ts FROM dataset_use WHERE tool = 'show' AND actor = 'mcp' AND detail IS NULL "
+             "GROUP BY ts HAVING count(DISTINCT dataset_id) >= ?")
+    where = f"tool = 'show' AND actor = 'mcp' AND detail IS NULL AND ts IN ({burst})"
+    total = store.db.execute(f"SELECT count(*) FROM dataset_use WHERE {where}", (int(min_burst),)).fetchone()[0]
+    days = store.db.execute(f"SELECT substr(ts, 1, 10), count(*) FROM dataset_use WHERE {where} GROUP BY 1 ORDER BY 1 DESC "
+                            "LIMIT 14", (int(min_burst),)).fetchall()
+    out = {"rows": total, "rows_total": store.db.execute("SELECT count(*) FROM dataset_use").fetchone()[0],
+           "min_burst": int(min_burst), "last_days": {d: n for d, n in days}, "deleted": 0, "dry_run": not apply}
+    if apply and total:
+        out["deleted"] = store.db.execute(f"DELETE FROM dataset_use WHERE {where}", (int(min_burst),)).rowcount
+        store.db.commit()
+    return out
+
+
 def _ago(days: int) -> str:
     # dataset_use.ts is CURRENT_TIMESTAMP (UTC); compare in UTC
     return (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def usage_counts(store: Store) -> dict[int, dict]:
-    """{dataset id: {uses_total, uses_30d, last_used, seen_30d}} in one query."""
+_usage_cache: dict[str, tuple] = {}
+
+
+def usage_counts(store: Store, max_age: float = 0) -> dict[int, dict]:
+    """{dataset id: {uses_total, uses_30d, last_used, seen_30d}} in one query (a full scan of dataset_use, ~0.7 s on the
+    Spark). max_age > 0 (the slim catalog list of the portal) reuses a result up to that many seconds old even when new
+    uses came in – the counts are then at most that much behind."""
+    key = str(getattr(store, "path", id(store)))
+    if max_age > 0:
+        hit = _usage_cache.get(key)
+        if hit and time.monotonic() - hit[0] < max_age:
+            return hit[1]
+    out = _usage_counts(store)
+    _usage_cache[key] = (time.monotonic(), out)
+    return out
+
+
+def _usage_counts(store: Store) -> dict[int, dict]:
     real, seen = ",".join(f"'{t}'" for t in REAL_USES), ",".join(f"'{t}'" for t in SEEN)
     d30 = _ago(30)
     out = {}
@@ -278,7 +317,7 @@ def add_reference(store: Store, path, title: str | None = None, description: str
                   project: str | None = None, visibility: str = "public", frequency: str | None = None,
                   next_expected: str | None = None, update_hint: str | None = None, note: str | None = None,
                   retrieved_at: str | None = None, script: str | None = None, keywords: list[str] | None = None,
-                  actor: str = "cli") -> dict:
+                  actor: str = "cli", origin: str | None = None) -> dict:
     """Register a folder or file as a dataset WITHOUT copying, profiling or converting it (holding 'reference'). The local
     model later describes it from README/Markdown files and the file listing only."""
     from fundus import datasets as ds
@@ -298,6 +337,8 @@ def add_reference(store: Store, path, title: str | None = None, description: str
                            "WHERE l.path = ? AND d.removed_at IS NULL", (str(p),)).fetchone()
     if dup:
         raise ValueError(f"{p} is already registered as dataset:{dup[0]}")
+    from fundus import dataset_storage as dst
+    origin = dst.check_origin(origin)
     s = scan(p)
     now = _now()
     t = title or p.name.replace("_", " ").replace("-", " ")
@@ -314,6 +355,8 @@ def add_reference(store: Store, path, title: str | None = None, description: str
         store.db.execute("INSERT INTO dataset_location(dataset_id, version, path, bytes, files, newest_mtime, checked_at, status, "
                          "manifest) VALUES (?,1,?,?,?,?,?,'ok',?)",
                          (did, str(p), s["bytes"], s["files"], s["newest_mtime"], now, json.dumps(s["manifest"], ensure_ascii=False)))
+        if origin:
+            store.db.execute("UPDATE dataset SET origin = ? WHERE id = ?", (origin, did))
         store.log("dataset", did, "insert", {"version": 1, "holding": "reference", "path": str(p), "files": s["files"], "bytes": s["bytes"]})
         slug = store.db.execute("SELECT slug FROM dataset WHERE id = ?", (did,)).fetchone()[0]
     return {"dataset": did, "ref": f"dataset:{did}", "slug": slug, "version": 1, "holding": "reference", "path": str(p),
@@ -337,7 +380,7 @@ def refresh_locations(store: Store, actor: str = "cli") -> dict:
     """Re-scan every reference dataset's location: bytes, files, newest file, status ok | missing | changed."""
     res = {"checked": 0, "ok": 0, "changed": [], "missing": []}
     rows = store.db.execute("SELECT l.* FROM dataset_location l JOIN dataset d ON d.id = l.dataset_id "
-                            "WHERE d.removed_at IS NULL").fetchall()
+                            "WHERE d.removed_at IS NULL AND d.evicted_at IS NULL").fetchall()   # evicted: the folder is gone on purpose
     for r in rows:
         p, now = Path(r["path"]), _now()
         res["checked"] += 1
@@ -410,6 +453,7 @@ def fixity(store: Store, budget_gb: float = 20, all: bool = False, actor: str = 
     failures to the changelog. Also reports orphan files (see orphans()) – reporting only, nothing is deleted."""
     from fundus import datasets as ds
     rows = store.db.execute("SELECT id, dataset_id, version, name, sha, ext, parquet_sha, verified_ok FROM dataset_file "
+                            "WHERE evicted_at IS NULL "      # evicted files are gone on purpose (dataset_storage)
                             "ORDER BY verified_at IS NOT NULL, verified_at, id").fetchall()
     budget, used = budget_gb * 1024 ** 3, 0
     hashed: dict[str, tuple[bool, str | None]] = {}
@@ -550,10 +594,12 @@ def lineage(store: Store, did: int, levels: int = 2) -> dict:
             frontier = nxt
     nodes = []
     for i, dep in sorted(depth.items(), key=lambda x: (x[1], x[0])):
-        r = q("SELECT title, visibility, removed_at FROM dataset WHERE id = ?", (i,)).fetchone()
+        r = q("SELECT title, visibility, removed_at, evicted_at FROM dataset WHERE id = ?", (i,)).fetchone()
         if r:
             nodes.append({"ref": f"dataset:{i}", "id": i, "title": r["title"], "depth": dep, "visibility": r["visibility"],
-                          **({"removed": True} if r["removed_at"] else {})})
+                          **({"removed": True} if r["removed_at"] else {}),
+                          **({"evicted": True, "note": "Input ausgelagert, anforderbar" if dep < 0 else "ausgelagert, anforderbar"}
+                             if r["evicted_at"] else {})})
     have = {n["id"] for n in nodes}
     return {"nodes": nodes, "edges": [{"from": f"dataset:{a}", "to": f"dataset:{b}"} for a, b in sorted(edges) if a in have and b in have]}
 
@@ -616,7 +662,7 @@ def aggregate(d, files) -> dict:
     main = min(tabs, key=lambda f: (-(f[F_ROWS] or 0), f[F_ID])) if tabs else None
     cols = [f[F_COLS] or 0 for f in tabs]
     both = tabs + docs
-    return {"tables": len(tabs), "rows": sum(f[F_ROWS] or 0 for f in tabs), "columns": (main[F_COLS] or 0) if main else 0,
+    return {"tables": len(tabs), "documents": len(docs), "rows": sum(f[F_ROWS] or 0 for f in tabs), "columns": (main[F_COLS] or 0) if main else 0,
             "columns_max": max(cols, default=0), "columns_total": sum(cols),
             "bytes": sum({f[F_SHA]: f[F_BYTES] or 0 for f in both}.values()),
             "formats": sorted({f[F_EXT] for f in both})}
@@ -650,8 +696,69 @@ def _disk_size(root: str, sha: str, ext: str) -> int:
     return n
 
 
-def catalog(store: Store, removed: bool = False) -> dict:
-    """Every dataset (internal included – the portal is admin) with catalog fields, facets and stock figures."""
+# Fields of a dataset in the slim list (portal table #daten: columns, facets, browser search, inspector head); the rest
+# comes per dataset on demand (GET /api/datasets/<id>).
+SLIM_KEYS = ("id", "ref", "slug", "title", "summary", "publisher", "publisher_group", "published", "period", "period_from", "period_to",
+             "geo", "project", "projects", "visibility", "status", "version", "lifecycle", "holding", "origin", "superseded_by",
+             "tables", "rows", "columns", "bytes", "keywords", "tags", "updated_at", "created_at", "frequency", "next_expected",
+             "last_checked", "update_due", "kind", "identifier", "jurisdiction", "act_type", "issuer", "in_force", "code_systems",
+             "stale_inputs", "removed_at", "size_class", "uses_30d", "last_used", "dormant", "inputs_n", "used_by_n", "slides_n",
+             "research_n")
+SLIM_USAGE_AGE = 120     # seconds the slim list may reuse the usage counts
+
+
+def research_counts(store: Store) -> dict[int, int]:
+    """{dataset id: number of hypotheses (results or pre-registrations naming it) and findings (evidence) using it}."""
+    have = {r[0] for r in store.db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if "hypothesis" not in have:
+        return {}
+    pat = re.compile(r"dataset:(\d+)")
+    users: dict[int, set] = {}
+    for hid, text in store.db.execute("SELECT hypothesis_id, inputs FROM hypothesis_result WHERE duplicate_of IS NULL "
+                                      "UNION ALL SELECT hypothesis_id, data FROM hypothesis_prereg"):
+        for m in pat.finditer(text or ""):
+            users.setdefault(int(m.group(1)), set()).add(("h", hid))
+    for fid, ref in store.db.execute("SELECT owner_id, ref FROM research_evidence WHERE owner_kind = 'finding' AND ref LIKE 'dataset:%'"):
+        m = pat.fullmatch(ref or "")
+        if m:
+            users.setdefault(int(m.group(1)), set()).add(("f", fid))
+    return {k: len(v) for k, v in users.items()}
+
+
+def slim(cat: dict, store: Store) -> dict:
+    """The catalog with only the list fields per dataset (about a third of the size), research use counts and the configured
+    text model (for the wording of "Frage an den Bestand"); bulky archive lists in the stats are cut."""
+    from fundus import datasets as ds
+    rn = research_counts(store)
+    out = []
+    for d in cat["datasets"]:
+        x = {k: d[k] for k in SLIM_KEYS if d.get(k) not in (None, "", [], {})}
+        if x.get("summary"):
+            x["summary"] = x["summary"][:240]
+        if x.get("keywords"):
+            x["keywords"] = x["keywords"][:6]
+        if rn.get(d["id"]):
+            x["research_n"] = rn[d["id"]]
+        out.append(x)
+    st = dict(cat["stats"])
+    st["fixity"] = {k: v for k, v in (st.get("fixity") or {}).items() if k != "failures"}
+    st["orphans"] = {k: v for k, v in (st.get("orphans") or {}).items() if k != "list"}
+    try:
+        model = ds.llm_model()
+    except Exception:                       # noqa: BLE001 – a label only
+        model = None
+    return {"stats": st, "facets": cat["facets"], "datasets": out, "slim": True, "model": model}
+
+
+def catalog(store: Store, removed: bool = False, slim_list: bool = False) -> dict:
+    """Every dataset (internal included – the portal is admin) with catalog fields, facets and stock figures. slim_list:
+    only the list fields (slim) and usage counts up to SLIM_USAGE_AGE seconds old."""
+    if slim_list:
+        return slim(_catalog(store, removed, usage_age=SLIM_USAGE_AGE), store)
+    return _catalog(store, removed)
+
+
+def _catalog(store: Store, removed: bool = False, usage_age: float = 0) -> dict:
     from fundus import datasets as ds
     q = store.db.execute
     rows = q(f"SELECT * FROM dataset WHERE removed_at IS {'NOT ' if removed else ''}NULL ORDER BY updated_at DESC").fetchall()
@@ -671,16 +778,18 @@ def catalog(store: Store, removed: bool = False) -> dict:
                        "AND i.version = d.current_version WHERE d.removed_at IS NULL GROUP BY i.input_id").fetchall())
     slides_n = {int(k): n for k, n in q("SELECT l.target_id, count(DISTINCT e.id) FROM exhibit_link l JOIN exhibit e ON e.id = l.exhibit_id "
                                         "WHERE l.target_kind = 'dataset' AND e.project != '_trash' GROUP BY l.target_id") if str(k).isdigit()}
-    uses = usage_counts(store)
+    uses = usage_counts(store, max_age=usage_age)
     locs = {r[0]: r for r in q("SELECT dataset_id, path, bytes, files, status, checked_at FROM dataset_location ORDER BY version")}
     groups = publisher_groups(store, [d["publisher"] for d in rows])
+    from fundus import project_data
+    in_projects = project_data.projects_map(store)      # portal projects the datasets are assigned to
     today = date.today()
     root = str(ds.files_dir(store))
 
     out, disk_seen = [], {}
     st = {"datasets": len(rows), "tables": 0, "rows": 0, "bytes_original": 0, "bytes_parquet": 0, "bytes_reference": 0,
           "internal": 0, "update_due": 0, "dormant": 0, "superseded": 0, "withdrawn": 0, "references": 0, "uses_30d": 0,
-          "texts": 0}
+          "texts": 0, "evicted": 0}
     fix = {"ok": 0, "failed": 0, "unchecked": 0, "oldest_verified": None, "failures": []}
     for d in rows:
         fl = files.get(d["id"], [])
@@ -708,14 +817,15 @@ def catalog(store: Store, removed: bool = False) -> dict:
                                             "file": f[F_NAME], "version": f[F_VER], "verified_at": vat})
             if vat and (fix["oldest_verified"] is None or vat < fix["oldest_verified"]):
                 fix["oldest_verified"] = vat
-        holding = d["holding"] or "stored"
+        holding = "evicted" if d["evicted_at"] else d["holding"] or "stored"
         loc = locs.get(d["id"])
-        if holding == "reference":
+        if (d["holding"] or "stored") == "reference":
             agg["bytes"] = loc["bytes"] if loc else 0
             st["references"] += 1
             st["bytes_reference"] += agg["bytes"] or 0
         u = uses.get(d["id"], {})
-        b = ds._brief(store, d, agg={**agg, "stale": stale.get(d["id"], []), "publisher_group": groups.get(d["publisher"])})
+        b = ds._brief(store, d, agg={**agg, "stale": stale.get(d["id"], []), "publisher_group": groups.get(d["publisher"]),
+                                         "projects": in_projects.get(d["id"], [])})
         pf, pt = period_years(d["period"])
         dormant = is_dormant(d, u.get("last_used"), today)
         b.update({"period_from": pf, "period_to": pt, "size_class": size_class(agg["bytes"]), "bytes_disk": disk,
@@ -737,6 +847,7 @@ def catalog(store: Store, removed: bool = False) -> dict:
         st["withdrawn"] += b["lifecycle"] == "withdrawn"
         st["uses_30d"] += b["uses_30d"]
         st["texts"] += bool(d["act_type"])
+        st["evicted"] += bool(d["evicted_at"])
     st["fixity"] = fix
     try:
         orph = json.loads((q("SELECT value FROM meta WHERE key = 'dataset_orphans'").fetchone() or ["{}"])[0])
@@ -766,6 +877,7 @@ def facets(store: Store, items: list[dict]) -> dict:
         add("visibility", x.get("visibility"))
         add("lifecycle", x.get("lifecycle"))
         add("holding", x.get("holding"))
+        add("origin", x.get("origin"))
         add("kind", x.get("kind") or "data")
         if x.get("kind") == "text":            # texts with versions: jurisdiction and act type (only texts carry them)
             add("jurisdiction", x.get("jurisdiction"))
@@ -781,7 +893,7 @@ def facets(store: Store, items: list[dict]) -> dict:
         if facet in LABELS:
             return LABELS[facet].get(v, v if v is not None else "–")
         return v if v is not None else "ohne Angabe"
-    order = ("project", "industry", "topic", "region", "publisher_group", "frequency", "visibility", "lifecycle", "holding", "kind",
+    order = ("project", "industry", "topic", "region", "publisher_group", "frequency", "visibility", "lifecycle", "holding", "origin", "kind",
              "jurisdiction", "act_type", "size", "status")
     out = {}
     for f in order:
@@ -817,8 +929,8 @@ def detail_extras(store: Store, d, out: dict) -> dict:
         s = q("SELECT * FROM dataset WHERE id = ?", (d["superseded_by"],)).fetchone()
         out["successor"] = _mini(s) if s else None
     out["predecessors"] = [_mini(r) for r in q("SELECT * FROM dataset WHERE superseded_by = ? ORDER BY id", (d["id"],))]
-    out["holding"] = d["holding"] or "stored"
-    out["location"] = location(store, d["id"]) if out["holding"] == "reference" else None
+    out["holding"] = "evicted" if d["evicted_at"] else d["holding"] or "stored"
+    out["location"] = location(store, d["id"]) if (d["holding"] or "stored") == "reference" else None
     out["lineage"] = lineage(store, d["id"])
     ch = version_changes(store, d)
     for v in out.get("versions") or []:

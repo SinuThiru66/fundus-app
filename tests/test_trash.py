@@ -159,3 +159,35 @@ def test_mcp_tools_and_portal_api(store, projects_root):
     assert code == 200
     code, _ = call(m, m.trash_api, "POST", "/api/trash", body={"action": "empty"}, origin="http://evil.example")
     assert code == 403
+
+
+def test_operations_group_trash_by_deletion(store, projects_root):
+    """The portal's Lebenszyklus groups the trash by operation: a set is one row, slides trashed together are one row
+    (one entry per slide), a later single slide is its own row; restoring several entries in one call."""
+    from test_reviews import call
+    a, b, c, d = setup(store, projects_root)
+    trash.trash(store, "slide", [a["exhibit_id"], d["exhibit_id"]], actor="mcp:SPARK X")      # two projects: two operations
+    store.db.execute("UPDATE trash SET trashed_at = '2026-11-01 10:00:00'")
+    trash.trash_set(store, "contoso/board", actor="portal")
+    ops = trash.operations(store)
+    assert ops["operations"] == 3 and ops["entries"] == 3 and ops["slides"] == 4
+    top = ops["ops"][0]
+    assert top["kind"] == "set" and top["slides"] == 2 and top["title"] == "Board" and top["project_title"] is None
+    assert {o["kind"] for o in ops["ops"][1:]} == {"exhibit"}
+    # slides of one batch from the same project: one 'selection'
+    trash.restore_many(store, [i for o in ops["ops"] for i in o["ids"]], actor="test")
+    assert trash.operations(store)["operations"] == 0
+    e = reg(store, write(projects_root, "Contoso/exhibits/extra", page("Extra"), png=png_bytes(rgb=(2, 2, 2))))
+    trash.trash(store, "slide", [a["exhibit_id"], e["exhibit_id"]], actor="portal")
+    ops = trash.operations(store)
+    assert ops["operations"] == 1 and ops["ops"][0]["kind"] == "selection" and len(ops["ops"][0]["ids"]) == 2
+    assert ops["ops"][0]["sets"] and ops["ops"][0]["previews"]
+    sl = trash.op_slides(store, ops["ops"][0]["ids"])["slides"]
+    assert {s["slug"] for s in sl} == {"cost", "extra"} and all(s["own_entry"] for s in sl)
+    m.configure(store.path)
+    code, g = call(m, m.trash_api, path="/api/trash", query=b"group=op")
+    assert code == 200 and g["ops"][0]["id"] == ops["ops"][0]["id"]
+    code, s2 = call(m, m.trash_api, path="/api/trash", query=("slides=" + ",".join(map(str, ops["ops"][0]["ids"]))).encode())
+    assert code == 200 and len(s2["slides"]) == 2
+    code, r = call(m, m.trash_api, "POST", "/api/trash", body={"action": "restore", "ids": ops["ops"][0]["ids"] + [99999]})
+    assert code == 200 and r["restored"] == 2 and r["failed"][0]["id"] == 99999

@@ -5,9 +5,14 @@
  *
  * Seitenleiste „Projekte“: jedes Projekt (eigener Name oder Kennung) führt zu seinen Folien; aufgeklappt zeigt es seine
  * Foliensätze. Das aktive Projekt ist immer aufgeklappt, weitere merkt sich der Browser (localStorage). Die Reihenfolge
- * (A–Z, Z–A, neueste/älteste zuerst) speichert Fundus für alle Geräte: POST /api/portal/settings {project_sort}.
+ * (A–Z, Z–A, neueste/älteste zuerst; gilt auch für die Foliensätze in jedem Projekt) speichert Fundus für alle Geräte: POST /api/portal/settings {project_sort}.
  */
-import { el, clear, icon } from './lib/dom.js';
+import { el, clear, icon, append } from './lib/dom.js';
+import { openMenu } from './lib/menu.js';
+import { openTeamDialog } from './views/team-ui.js';
+
+export { openMenu };
+import { SORTS, sortedBy } from './lib/sort.js';
 import * as fmt from './lib/fmt.js';
 import * as folien from './views/folien.js';
 import * as pruefungen from './views/pruefungen.js';
@@ -15,18 +20,21 @@ import * as suche from './views/suche.js';
 import * as statistik from './views/statistik.js';
 import * as fotos from './views/fotos.js';
 import * as datenqualitaet from './views/datenqualitaet.js';
-import * as papierkorb from './views/papierkorb.js';
-import * as archiv from './views/archiv.js';
 import * as daten from './views/daten.js';
 import * as verwaltung from './views/verwaltung.js';
 import * as austausch from './views/austausch.js';
 import * as forschung from './views/forschung.js';
+import * as heute from './views/heute.js';
+import * as belege from './views/belege.js';
+import * as lebenszyklus from './views/lebenszyklus.js';
+import './lib/palette.js';   // Befehlspalette ⌘K (window.fundusPalette)
 
-const VIEWS = [{ id: 'folien', label: 'Folien', view: folien }, { id: 'pruefungen', label: 'Prüfungen', view: pruefungen },
+const VIEWS = [{ id: 'heute', label: 'Heute', view: heute }, { id: 'folien', label: 'Folien', view: folien }, { id: 'pruefungen', label: 'Prüfungen', view: pruefungen },
+  { id: 'belege', label: 'Belege', view: belege }, { id: 'lebenszyklus', label: 'Archiv & Papierkorb', view: lebenszyklus },
   { id: 'suche', label: 'Foliensuche', view: suche }, { id: 'statistik', label: 'Fundus-Statistik', view: statistik },
   { id: 'mediathek', label: 'Mediathek', view: fotos }, { id: 'fotos', label: 'Mediathek', view: fotos },   // #fotos: alte Links
-  { id: 'datenqualitaet', label: 'Datenqualität', view: datenqualitaet }, { id: 'papierkorb', label: 'Papierkorb', view: papierkorb },
-  { id: 'archiv', label: 'Archiv', view: archiv }, { id: 'daten', label: 'Datensätze', view: daten },
+  { id: 'datenqualitaet', label: 'Datenqualität', view: datenqualitaet }, { id: 'papierkorb', label: 'Papierkorb', view: lebenszyklus },
+  { id: 'archiv', label: 'Archiv', view: lebenszyklus }, { id: 'daten', label: 'Datensätze', view: daten },
   { id: 'forschung', label: 'Forschung', view: forschung },
   { id: 'erhalten', label: 'Erhaltene Foliensätze', view: austausch }, { id: 'gesendet', label: 'Gesendet', view: austausch.gesendet },
 
@@ -128,108 +136,168 @@ function hashSel() {
 }
 const projectHref = (p) => `#folien?p=${encodeURIComponent(p)}`;
 const setHref = (p, id) => `#folien?p=${encodeURIComponent(p)}&set=${encodeURIComponent(id)}`;
+// Daten eines Projekts: Steckbrief des Datensatzes mit dem Projekt (p) für Seitenleiste und Zurück-Link
+const dataHref = (p, d) => `#daten?d=${encodeURIComponent(d.slug ?? d.id)}&p=${encodeURIComponent(p)}`;
+const DATA_ICON = { table: 'ic-table', document: 'ic-doc', text: 'ic-para' };
+const DATA_KIND = { table: 'Tabelle', document: 'Dokumente', text: 'Text mit Fassungen' };
 
-const SORTS = [
-  { value: 'name_asc', label: 'A–Z' }, { value: 'name_desc', label: 'Z–A' },
-  { value: 'created_desc', label: 'Neueste zuerst' }, { value: 'created_asc', label: 'Älteste zuerst' },
-];
-const byName = (a, b) => (a.title || a.project).localeCompare(b.title || b.project, 'de', { sensitivity: 'base', numeric: true });
-function sorted(ps, sort) {
-  const out = [...ps];
-  if (sort === 'name_desc') out.sort((a, b) => byName(b, a));
-  else if (sort === 'created_desc') out.sort((a, b) => (b.created_at ?? '').localeCompare(a.created_at ?? '') || byName(a, b));
-  else if (sort === 'created_asc') out.sort((a, b) => (a.created_at ?? '\uffff').localeCompare(b.created_at ?? '\uffff') || byName(a, b));
-  else out.sort(byName);
-  return out;
-}
 function sortControl() {
   const cur = overview?.project_sort ?? 'name_asc';
-  const sel = el('select.pnav__sort', { 'aria-label': 'Projekte sortieren', title: 'Reihenfolge der Projekte (gilt auf allen Geräten)' },
+  const sel = el('select.pnav__sort', { 'aria-label': 'Projekte sortieren', title: 'Reihenfolge der Projekte und ihrer Foliensätze (gilt auf allen Geräten)' },
     SORTS.map((o) => el('option', { value: o.value }, o.label)));
   sel.value = cur;
   sel.addEventListener('change', async () => {
     const prev = overview.project_sort;
     overview.project_sort = sel.value; buildNav();
+    window.dispatchEvent(new CustomEvent('fundus:project-sort', { detail: sel.value }));   // Foliensatz-Leiste der Folienseite
     document.querySelector('.pnav__sort')?.focus();
     try {
       const r = await fetch('/api/portal/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ project_sort: sel.value }) });
       if (!r.ok) throw new Error((await r.json().catch(() => null))?.error ?? `HTTP ${r.status}`);
     } catch (e) {
       overview.project_sort = prev; buildNav();
+      window.dispatchEvent(new CustomEvent('fundus:project-sort', { detail: prev }));
       toast(`Sortierung nicht gespeichert: ${e.message}`, 5000);
     }
   });
   return sel;
 }
 
+// ---------------------------------------------------------------- Seitenleiste (0.3)
+// Aufbau nach Häufigkeit: Suche · Arbeit (Heute, Prüfungen, gespeicherte Suchen) · Projekte (eigener Scrollbereich mit
+// Filter, Angeheftet, Alle) · Bibliothek (Belege, Datensätze, Forschung, Mediathek) · Fusszeile (Lebenszyklus, Austausch,
+// Erscheinungsbild, Verwaltung). Angeheftete Projekte speichert Fundus für alle Geräte: POST /api/portal/settings {project_pins}.
+let pnavFilter = '';
+async function savePins(pins) {
+  const prev = overview.project_pins;
+  overview.project_pins = pins; buildNav(); syncNav();
+  try {
+    const r = await fetch('/api/portal/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ project_pins: pins }) });
+    if (!r.ok) throw new Error((await r.json().catch(() => null))?.error ?? `HTTP ${r.status}`);
+  } catch (e) { overview.project_pins = prev; buildNav(); syncNav(); toast(`Nicht gespeichert: ${e.message}`, 5000); }
+}
+/** Kontextmenü eines Projekts (Rechtsklick oder ⋯): Aktionen der Ebene Projekt an einem Ort. */
+function projectMenu(p, anchor) {
+  const pins = arr(overview?.project_pins);
+  const pinned = pins.includes(p.project);
+  const items = [
+    ['Öffnen', () => { location.hash = projectHref(p.project); }],
+    [pinned ? 'Lösen' : 'Anheften', () => savePins(pinned ? pins.filter((x) => x !== p.project) : [...pins, p.project])],
+    ['Umbenennen …', async () => {
+      const t = window.prompt(`Anzeigename für „${p.project}“ (leer: Kennung anzeigen)`, p.title || '');
+      if (t === null) return;
+      try {
+        const r = await fetch('/api/names', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ project: p.project, title: t.trim() }) });
+        if (!r.ok) throw new Error((await r.json().catch(() => null))?.error ?? `HTTP ${r.status}`);
+        toast('Umbenannt.'); refreshNav();
+      } catch (e) { toast(`Nicht umbenannt: ${e.message}`, 5000); }
+    }],
+    ['Weitere Projektaktionen …', () => { location.hash = `${projectHref(p.project)}&menu=project`; }],
+  ];
+  if (!p.team) {
+    items.splice(items.length - 1, 0, ['Gemeinsam bearbeiten …', () => {
+      openTeamDialog({ project: p.project, title: p.title, team: null, ctx: { toast } }).then(() => { refreshNav(); syncNav(); });
+    }]);
+  } else {
+    items.splice(items.length - 1, 0, ['Mitglieder …', () => {
+      openTeamDialog({ project: p.project, title: p.title, team: { role: p.team_role }, ctx: { toast } }).then(() => { refreshNav(); syncNav(); });
+    }]);
+  }
+  openMenu(anchor, items);
+}
+function projectItem(p) {
+  const sets = sortedBy(arr(p.sets), overview?.project_sort);   // Foliensätze in derselben Reihenfolge wie die Projekte
+  const data = arr(p.datasets);
+  const subId = `pnav-sets-${p.project}`;
+  const toggle = el('button.pnav__toggle', { type: 'button', 'aria-expanded': 'false', 'aria-controls': subId,
+    'aria-label': `${data.length ? 'Foliensätze und Daten' : 'Foliensätze'} von ${p.title || p.project}` }, el('span.pnav__chev', { 'aria-hidden': 'true' }));
+  const link = el('a.nav__link.pnav__link', { href: projectHref(p.project), data: { project: p.project },
+    class: `nav__link pnav__link${p.title ? '' : ' pnav__link--untitled'}`, title: p.title ? `${p.title} (${p.project})` : `${p.project} – Titel fehlt (Rechtsklick › Umbenennen)` },
+    el('span', p.title || p.project),
+    p.team ? el('span.pnav__team', { title: 'Gemeinsames Projekt' }, '👥') : null,
+    (p.exhibits || !data.length) ? el('span.nav__count', fmt.int(p.exhibits ?? 0)) : null);
+  const more = el('button.pnav__more', { type: 'button', 'aria-label': `Aktionen für ${p.title || p.project}`, title: 'Projektaktionen' }, '⋯');
+  more.addEventListener('click', (e) => { e.preventDefault(); projectMenu(p, more); });
+  link.addEventListener('contextmenu', (e) => { e.preventDefault(); projectMenu(p, link); });
+  const sub = el('ul.pnav__sets', { id: subId, role: 'list' }, sets.map((s) => el('li.pnav__row',
+    el('a.nav__link.pnav__set', { href: setHref(p.project, s.id), data: { project: p.project, set: String(s.id) }, title: `${s.title} (${s.slug})` },
+      el('span', s.title || s.slug), el('span.nav__count', fmt.int(s.exhibits ?? 0))))),
+  data.map((d, i) => el('li', { class: `pnav__row${i === 0 && sets.length ? ' pnav__row--data' : ''}` },
+    el('a.nav__link.pnav__set.pnav__data', { href: dataHref(p.project, d), data: { project: p.project, dataset: d.slug },
+      title: `${d.title} · ${DATA_KIND[d.icon] ?? 'Daten'}${d.visibility === 'internal' ? ' · intern' : ''}` },
+    icon(DATA_ICON[d.icon] ?? 'ic-table'), el('span', d.title || d.slug)))));
+  const li = el('li.pnav__item', { data: { project: p.project } }, el('div.pnav__row', toggle, link, more), sub);
+  toggle.addEventListener('click', () => {
+    const open = toggle.getAttribute('aria-expanded') !== 'true';
+    if (open) openSet.add(p.project); else openSet.delete(p.project);
+    saveOpen(); setOpen(li, open);
+  });
+  return li;
+}
+
 function buildNav() {
   const nav = clear(document.getElementById('nav'));
   const dec = fbCounts?.decisions ?? 0;
-  // Aufbau der Leiste: Foliensuche (wie ein Suchfeld) mit den gespeicherten Suchen darunter · Projekte ·
-  // Bibliothek (Mediathek, Datensätze, Archiv, Papierkorb) · Überblick (Prüfungen, Fundus-Statistik)
-  nav.append(el('a.nav__link.nav__search.nav__link--search', { href: '#suche', data: { view: 'suche' }, title: 'Semantische Suche über alle Folien' },
-    icon('ic-search'), el('span.nav__search-text', 'Folien suchen …')));
-  const ss = arr(saved);
-  if (ss.length) {
-    nav.append(el('ul.snav', { role: 'list', 'aria-label': 'Gespeicherte Suchen' }, ss.map((c) => el('li',
-      el('a.nav__link.snav__link', { href: `#suche?c=${c.id}`, data: { cid: String(c.id) }, title: `Gespeicherte Suche: ${c.name}${c.question ? ` – „${c.question}“` : ''} (${c.ref})` },
-        icon('ic-search'), el('span', c.name), el('span.nav__count', fmt.int(c.slides ?? 0)))))));
-  }
-  nav.append(el('div.pnav__head', el('span.sidebar__label', { id: 'pnav-label' }, 'Projekte'), overview?.projects?.length > 1 ? sortControl() : null));
-  const ps = sorted(arr(overview?.projects), overview?.project_sort);
-  const tree = el('ul.pnav', { role: 'list', 'aria-labelledby': 'pnav-label' });
-  if (!ps.length) nav.append(el('p.small.muted.pnav__empty', overview ? 'Noch keine Projekte.' : 'Lade Projekte …'));
-  for (const p of ps) {
-    const sets = arr(p.sets);
-    const subId = `pnav-sets-${p.project}`;
-    const toggle = el('button.pnav__toggle', { type: 'button', 'aria-expanded': 'false', 'aria-controls': subId,
-      'aria-label': `Foliensätze von ${p.title || p.project}` }, el('span.pnav__chev', { 'aria-hidden': 'true' }));
-    const link = el('a.nav__link.pnav__link', { href: projectHref(p.project), data: { project: p.project }, title: p.title ? `${p.title} (${p.project})` : p.project },
-      icon('ic-folder'), el('span', p.title || p.project), el('span.nav__count', fmt.int(p.exhibits ?? 0)));
-    // Einstellungen (Name, Sichtbarkeit, Archiv) nur über die Schaltfläche „Einstellungen“ der Folienseite, kein Zahnrad in der Seitenleiste
-    const sub = el('ul.pnav__sets', { id: subId, role: 'list' }, sets.map((s) => el('li.pnav__row',
-      el('a.nav__link.pnav__set', { href: setHref(p.project, s.id), data: { project: p.project, set: String(s.id) }, title: `${s.title} (${s.slug})` },
-        icon('ic-slides'), el('span', s.title || s.slug), el('span.nav__count', fmt.int(s.exhibits ?? 0))))));
-    const li = el('li.pnav__item', { data: { project: p.project } },
-      el('div.pnav__row', toggle, link), sub);
-    toggle.addEventListener('click', () => {
-      const open = toggle.getAttribute('aria-expanded') !== 'true';
-      if (open) openSet.add(p.project); else openSet.delete(p.project);
-      saveOpen(); setOpen(li, open);
-    });
-    tree.append(li);
-  }
-  if (ps.length) nav.append(tree);
-  const group = (label, ...links) => { nav.append(el('span.sidebar__label.nav__group', label)); links.filter(Boolean).forEach((l) => nav.append(l)); };
+  const link = (cls, href, label, count, opts = {}) => el(`a.nav__link.${cls}`, { href, title: opts.title },
+    opts.icon ? icon(opts.icon) : null, el('span', label),
+    count ? el('span.nav__count', { class: `nav__count${opts.badge ? ' badge badge--danger' : ''}`, title: opts.countTitle }, fmt.int(count)) : null);
+  // Suche (⌘K öffnet die Befehlspalette, sobald sie geladen ist; sonst die Foliensuche)
+  const search = el('a.nav__link.nav__search.nav__link--search', { href: '#suche', id: 'nav-search', title: 'Suchen in Folien, Belegen, Datensätzen (⌘K)' },
+    icon('ic-search'), el('span.nav__search-text', 'Suchen …'), el('kbd.nav__kbd', '⌘K'));
+  search.addEventListener('click', (e) => { if (window.fundusPalette) { e.preventDefault(); window.fundusPalette(); } });
+  nav.append(search);
+  // Arbeit
+  const work = el('div.nav__block', { role: 'group', 'aria-label': 'Arbeit' },
+    link('nav__link--today', '#heute', 'Heute', dec, { icon: 'ic-inbox', badge: true, countTitle: `${dec} Entscheidungen warten`, title: 'Was ich entscheiden muss, was die Agenten gemacht haben' }),
+    link('nav__link--reviews', '#pruefungen', 'Prüfungen', fbCounts?.open ?? 0, { icon: 'ic-check', countTitle: 'offene Prüfpunkte', title: 'Entscheidungen, offene Punkte, laufende Prüfungen' }));
+  // Favorisierte Foliensätze (★ im Kopf eines Foliensatzes) – ganz oben, auch in der iPhone-App
+  const favSets = arr(overview?.set_favorites).map((id) => {
+    for (const p of arr(overview?.projects)) { const s = arr(p.sets).find((x) => x.id === id); if (s) return { p, s }; }
+    return null;
+  }).filter(Boolean);
+  favSets.forEach(({ p, s }) => work.append(el('a.nav__link.fsnav__link', { href: setHref(p.project, s.id), data: { project: p.project, set: String(s.id) },
+    title: `Favorit: ${s.title || s.slug} · ${p.title || p.project}` }, icon('ic-star', 'nav__icon fsnav__star'), el('span', s.title || s.slug), el('span.nav__count', fmt.int(s.exhibits ?? 0)))));
+  arr(saved).forEach((c) => work.append(el('a.nav__link.snav__link', { href: `#suche?c=${c.id}`, data: { cid: String(c.id) }, title: `Gespeicherte Suche: ${c.name}` },
+    icon('ic-search'), el('span', c.name), el('span.nav__count', fmt.int(c.slides ?? 0)))));
+  nav.append(work);
+  // Projekte
+  const ps = sortedBy(arr(overview?.projects), overview?.project_sort);
+  const filter = el('input.pnav__filter', { type: 'search', placeholder: 'Projekte filtern', 'aria-label': 'Projekte filtern', value: pnavFilter });
+  nav.append(el('div.pnav__head', el('span.sidebar__label', { id: 'pnav-label' }, 'Projekte'), ps.length > 1 ? sortControl() : null));
+  if (ps.length > 8) nav.append(filter);
+  const scroll = el('div.pnav-scroll');
+  const draw = () => {
+    const q = pnavFilter.trim().toLowerCase();
+    const pins = arr(overview?.project_pins);
+    const match = (p) => !q || `${p.title ?? ''} ${p.project}`.toLowerCase().includes(q);
+    const pinned = pins.map((id) => ps.find((p) => p.project === id)).filter(Boolean).filter(match);
+    const rest = ps.filter((p) => !pins.includes(p.project) && match(p));
+    const out = [];
+    if (pinned.length) out.push(el('div.pnav__sub', 'Angeheftet'), el('ul.pnav', { role: 'list', 'aria-label': 'Angeheftete Projekte' }, pinned.map(projectItem)));
+    if (rest.length) out.push(pinned.length ? el('div.pnav__sub', 'Alle') : null, el('ul.pnav', { role: 'list', 'aria-labelledby': 'pnav-label' }, rest.map(projectItem)));
+    if (!ps.length) out.push(el('p.small.muted.pnav__empty', overview ? 'Noch keine Projekte.' : 'Lade Projekte …'));
+    else if (!pinned.length && !rest.length) out.push(el('p.small.muted.pnav__empty', 'Kein Projekt passt.'));
+    scroll.replaceChildren(...out.filter(Boolean));
+    syncNav();
+  };
+  filter.addEventListener('input', () => { pnavFilter = filter.value; draw(); });
+  nav.append(scroll);
+  draw();
+  // Bibliothek
   const researchN = (research?.stats ?? research)?.hypotheses ?? null;
-  group('Bibliothek',
-    el('a.nav__link.nav__link--photos', { href: '#mediathek', title: 'Mediathek: Fotos und Videos der Feldforschung' },
-      icon('ic-photo'), el('span', 'Mediathek')),
-    el('a.nav__link.nav__link--data', { href: '#daten', title: 'Datensätze für Analysen – gespeichert, beschrieben, abfragbar' },
-      icon('ic-table'), el('span', 'Datensätze')),
-    // Forschung: one entry with the number of hypotheses – only when the server knows the research part.
-    // GET /api/research?stats=1 answers {hypotheses, findings, …}; the full board has them under .stats
-    researchN !== null ? el('a.nav__link.nav__link--research', { href: '#forschung', title: 'Forschung: Hypothesen und Findings mit Ergebnis und Interpretation' },
-      icon('ic-flask'), el('span', 'Forschung'), el('span.nav__count', fmt.int(researchN))) : null,
-    el('a.nav__link.nav__link--archive', { href: '#archiv', title: 'Archivierte Folien – auffindbar, aber nicht mehr im Projekt gelistet' },
-      icon('ic-archive'), el('span', 'Archiv'), archiveN ? el('span.nav__count', fmt.int(archiveN)) : null),
-    el('a.nav__link.nav__link--trash', { href: '#papierkorb', title: 'Gelöschte Folien, Foliensätze und Projekte – nach 30 Tagen endgültig weg' },
-      icon('ic-trash'), el('span', 'Papierkorb'), trashN ? el('span.nav__count', fmt.int(trashN)) : null));
-  group('Austausch',
-    el('a.nav__link.nav__link--received', { href: '#erhalten', title: 'Foliensätze, die dir andere Fundus-Installationen geschickt haben' },
-      icon('ic-inbox'), el('span', 'Erhaltene Foliensätze'), receivedNew ? el('span.nav__count.badge.badge--accent', { title: `${receivedNew} neu` }, fmt.int(receivedNew)) : null),
-    el('a.nav__link.nav__link--sent', { href: '#gesendet', title: 'Gesendete oder als Paket exportierte Foliensätze' },
-      icon('ic-send'), el('span', 'Gesendet')));
-  group('Überblick',
-    el('a.nav__link.nav__link--reviews', { href: '#pruefungen', data: { view: 'pruefungen' }, title: 'Freigegebene Prüfungen und Feedback' },
-      icon('ic-check'), el('span', 'Prüfungen'),
-      dec ? el('span.nav__count.badge.badge--danger', { title: `${dec} Punkte warten auf deine Entscheidung` }, String(dec))
-        : fbCounts?.open ? el('span.nav__count', { title: 'offene Feedback-Punkte' }, fmt.int(fbCounts.open)) : null),
-    el('a.nav__link.nav__link--stats', { href: '#statistik', title: 'Kennzahlen des Evidenzarchivs (wie im Dashboard)' },
-      icon('ic-stats'), el('span', 'Fundus-Statistik')));
-  group('Verwaltung',
-    el('a.nav__link.nav__link--admin', { href: '#verwaltung', title: 'Einstellungen dieses Fundus: Fundus Cloud (verschlüsselt teilen), Kontakte' },
-      icon('ic-gear'), el('span', 'Verwaltung')));
+  const mods = overview?.modules ?? {};
+  nav.append(el('div.nav__block.nav__block--lib', { role: 'group', 'aria-label': 'Bibliothek' },
+    el('span.sidebar__label', 'Bibliothek'),
+    link('nav__link--evidence', '#belege', 'Belege', overview?.evidence_count ?? 0, { icon: 'ic-doc', title: 'Zahlen, Fakten, Zitate, Studien und Prognosen mit Quelle' }),
+    link('nav__link--data', '#daten', 'Datensätze', 0, { icon: 'ic-table', title: 'Datensätze für Analysen – gespeichert, beschrieben, abfragbar' }),
+    researchN !== null && mods.research !== false ? link('nav__link--research', '#forschung', 'Forschung', researchN, { icon: 'ic-flask', title: 'Hypothesen und Findings' }) : null,
+    mods.media !== false ? link('nav__link--photos', '#mediathek', 'Mediathek', 0, { icon: 'ic-photo', title: 'Fotos und Videos der Feldforschung' }) : null));
+  // Fusszeile: Lebenszyklus, Austausch
+  const foot = clear(document.getElementById('sidebar-links'));
+  append(foot, [
+    el('a.foot__link.nav__link--lifecycle', { href: '#lebenszyklus', title: 'Archiviert, gesperrt, Papierkorb' }, 'Archiv & Papierkorb', trashN ? el('span.foot__count', fmt.int(trashN)) : null),
+    (receivedNew || mods.cloud) ? el('a.foot__link.nav__link--received', { href: '#erhalten', title: 'Fundus Cloud: erhaltene und gesendete Foliensätze' }, 'Austausch',
+      receivedNew ? el('span.foot__count.foot__count--new', fmt.int(receivedNew)) : null) : null]);
   syncNav();
 }
 function setOpen(li, open) {
@@ -255,21 +323,44 @@ export function syncNav() {
   const inReceived = location.hash.startsWith('#erhalten');
   const inSent = location.hash.startsWith('#gesendet');
   const inResearch = location.hash.startsWith('#forschung');
+  const inToday = !location.hash || location.hash.startsWith('#heute');
+  const inEvidence = location.hash.startsWith('#belege');
+  const inLife = location.hash.startsWith('#lebenszyklus') || inTrash || inArchive;
+  document.querySelector('.nav__link--today')?.classList.toggle('active', inToday);
+  document.querySelector('.nav__link--evidence')?.classList.toggle('active', inEvidence);
+  document.querySelector('.nav__link--lifecycle')?.classList.toggle('active', inLife);
   document.querySelector('.nav__link--research')?.classList.toggle('active', inResearch);
   document.querySelector('.nav__link--received')?.classList.toggle('active', inReceived);
   document.querySelector('.nav__link--sent')?.classList.toggle('active', inSent);
   document.querySelector('.nav__link--data')?.classList.toggle('active', inData);
-  document.querySelector('.nav__link--admin')?.classList.toggle('active', inAdmin);
+  document.getElementById('nav-admin')?.classList.toggle('active', inAdmin);
+  document.getElementById('nav-admin')?.setAttribute('aria-current', inAdmin ? 'page' : 'false');
   document.querySelector('.nav__link--archive')?.classList.toggle('active', inArchive);
   document.querySelector('.nav__link--trash')?.classList.toggle('active', inTrash);
   document.querySelector('.nav__link--photos')?.classList.toggle('active', inPhotos);
-  if (inReviews || inSearch || inStats || inPhotos || inTrash || inArchive || inData || inAdmin || inReceived || inSent || inResearch) {
+  // Steckbrief eines Datensatzes aus einem Projekt (#daten?d=<slug>&p=<projekt>): Projekt aufgeklappt, Datensatz markiert
+  const dq = inData ? new URLSearchParams(location.hash.split('?')[1] ?? '') : null;
+  const dataP = dq?.get('p') && dq?.get('d') ? dq.get('p') : null;
+  if (dataP && document.querySelector(`.pnav__item[data-project="${CSS.escape(dataP)}"]`)) {
+    document.querySelector('.nav__link--data')?.classList.remove('active');
+    const d = dq.get('d');
+    document.querySelectorAll('.pnav__item').forEach((li) => setOpen(li, li.dataset.project === dataP || openSet.has(li.dataset.project)));
+    document.querySelectorAll('.pnav__link, .pnav__set').forEach((a) => {
+      const on = a.classList.contains('pnav__data') && a.dataset.project === dataP && a.dataset.dataset === d;
+      a.classList.toggle('active', on);
+      if (on) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
+      if (a.classList.contains('pnav__link')) a.classList.toggle('pnav__link--within', a.dataset.project === dataP);
+    });
+    return;
+  }
+  if (inReviews || inSearch || inStats || inPhotos || inTrash || inArchive || inData || inAdmin || inReceived || inSent || inResearch || inToday || inEvidence || inLife) {
     document.querySelectorAll('.pnav__link, .pnav__set').forEach((a) => { a.classList.remove('active', 'pnav__link--within'); a.removeAttribute('aria-current'); });
     document.querySelectorAll('.pnav__item').forEach((li) => setOpen(li, openSet.has(li.dataset.project)));
     return;
   }
   const active = p ?? document.querySelector('.pnav__item')?.dataset.project ?? null;
   document.querySelectorAll('.pnav__item').forEach((li) => setOpen(li, li.dataset.project === active || openSet.has(li.dataset.project)));
+  document.querySelectorAll('.fsnav__link').forEach((a) => a.classList.toggle('active', a.dataset.project === active && a.dataset.set === set));
   document.querySelectorAll('.pnav__link, .pnav__set').forEach((a) => {
     const on = a.dataset.project === active && (a.classList.contains('pnav__set') ? a.dataset.set === set : !set);
     a.classList.toggle('active', on);
@@ -298,13 +389,15 @@ export async function refreshNav() {
     archiveN = a?.ok ? ((await a.json()).total ?? 0) : archiveN;
     receivedNew = rc?.ok ? ((await rc.json()).new ?? 0) : receivedNew;
     research = rr?.ok ? await rr.json().catch(() => research) : (rr && rr.status === 404 ? null : research);
+    const ps = arr(overview?.projects);
+    if (document.querySelector('#sidebar-status')?.textContent.includes('Verbinde')) setStatus('ok', `verbunden · ${fmt.int(ps.reduce((n, p) => n + (p.exhibits ?? 0), 0))} Folien in ${fmt.int(ps.length)} Projekten`);
   } catch { if (!overview) setStatus('crit', 'Fundus-Server antwortet nicht'); }
   buildNav();
 }
 
 // ---------------------------------------------------------------- Router
 function currentView() {
-  const h = (location.hash || '#folien').slice(1).split('?')[0];
+  const h = (location.hash || '#heute').slice(1).split('?')[0];
   return VIEWS.find((v) => v.id === h) ?? VIEWS[0];
 }
 function render() {
@@ -314,8 +407,37 @@ function render() {
   cleanup = v.view.render(root, { toast, setStatus, syncNav, refreshNav });
   document.title = `${v.label} · Fundus-Portal`;
   syncNav();
+  // eine Portal-Ansicht zählen (Nutzungsmessung; das Polling der Seitenleiste zählt nicht)
+  fetch('/api/usage', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ view: v.id }) }).catch(() => {});
+}
+
+/** Gesundheit der Suche (GET /api/health): fällt die semantische Suche aus, sagt es die Statuszeile. */
+async function checkHealth() {
+  try {
+    const r = await fetch('/api/health', { cache: 'no-store' });
+    if (!r.ok) return;
+    const h = await r.json();
+    const sst = h.search?.state;
+    if (sst === 'degraded' || sst === 'down') {
+      setStatus(sst === 'down' ? 'crit' : 'warn', h.search.last_fallback?.label || h.search.label || 'Semantische Suche gestört – nur Volltext');
+      document.getElementById('sidebar-status').title = `${h.search.fallbacks ?? 0} von ${h.search.searches ?? 0} Suchen der letzten ${h.search.hours ?? 24} Std. ohne Embeddings`;
+    }
+  } catch { /* Server kurz weg */ }
 }
 window.addEventListener('hashchange', render);
+
+// ---------------------------------------------------------------- Telefon: Seitenleiste als Schublade (☰)
+const navOpenBtn = document.getElementById('nav-open');
+const scrim = document.getElementById('nav-scrim');
+function setDrawer(open) {
+  shell.classList.toggle('nav-open', open);
+  scrim.hidden = !open;
+  navOpenBtn?.setAttribute('aria-expanded', String(open));
+}
+navOpenBtn?.addEventListener('click', () => setDrawer(!shell.classList.contains('nav-open')));
+scrim?.addEventListener('click', () => setDrawer(false));
+window.addEventListener('hashchange', () => setDrawer(false));
+document.getElementById('sidebar').addEventListener('click', (e) => { if (e.target.closest('a[href^="#"]') && matchMedia('(max-width: 760px)').matches) setDrawer(false); });
 
 // ---------------------------------------------------------------- Selbst aktualisieren
 // Jede Minute (und beim Zurückkehren in den Tab): neue Portal-Version (index.html nennt neue ?v=) → neu laden; neue Daten
@@ -329,7 +451,7 @@ for (const ev of ['pointerdown', 'keydown', 'wheel', 'touchstart', 'input']) add
 const idle = () => Date.now() - lastInput > 30000 && !document.hidden && !document.querySelector('dialog[open]')
   && !document.activeElement?.closest?.('input, textarea, select, [contenteditable]');
 const dataSig = () => JSON.stringify([arr(overview?.projects).map((p) => [p.project, p.exhibits, p.versions, p.updated_at, p.archived,
-  arr(p.sets).map((x) => [x.id, x.exhibits, x.updated_at])]), fbCounts?.open, fbCounts?.decisions, arr(saved).map((c) => [c.id, c.slides]), trashN, archiveN, receivedNew,
+  arr(p.sets).map((x) => [x.id, x.exhibits, x.updated_at]), arr(p.datasets).map((x) => [x.id, x.title, x.icon])]), fbCounts?.open, fbCounts?.decisions, arr(saved).map((c) => [c.id, c.slides]), trashN, archiveN, receivedNew,
   (research?.stats ?? research)?.hypotheses ?? null]);
 let pending = null;   // 'code' | 'data'
 const banner = el('div.upd-banner', { role: 'status', hidden: true });
@@ -374,5 +496,6 @@ setInterval(checkUpdates, 60000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) checkUpdates(); });
 
 buildNav();
-refreshNav();
+refreshNav().then(checkHealth);
 render();
+setInterval(checkHealth, 5 * 60000);

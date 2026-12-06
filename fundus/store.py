@@ -15,6 +15,7 @@ records and the changelog work the same everywhere. Typical importer use:
 """
 from __future__ import annotations
 
+import sys
 import hashlib
 import json
 import os
@@ -27,6 +28,7 @@ from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 
 from fundus import config as _config
+from fundus import migrations
 from fundus import vocab
 from fundus.publisher_aliases import ALIASES
 from fundus.publisher_types import TYPES as PUBLISHER_TYPES
@@ -151,6 +153,7 @@ class Store:
         self.db.execute("PRAGMA journal_mode = WAL")
         self.actor = "api"
         self.warnings: list[str] = []   # notes from the last add() (unit mismatches …), shown by the MCP server
+        self.migration: dict | None = None   # result of the migrations run by the last full init
         self._columns: dict[str, list[str]] = {}
         self._vocab: set[tuple[str, str]] | None = None
         self.init()
@@ -160,7 +163,7 @@ class Store:
         """Changes when the schema, the migrations or the seed data change (then init() has work to do)."""
         here = Path(__file__).parent
         h = hashlib.sha1(SCHEMA_VERSION.encode())
-        for f in ("schema.sql", "store.py", "vocab.py", "geo.py", "publisher_aliases.py"):
+        for f in ("schema.sql", "store.py", "migrations.py", "vocab.py", "geo.py", "publisher_aliases.py"):
             try:
                 h.update((here / f).read_bytes())
             except OSError:
@@ -190,7 +193,8 @@ class Store:
         fp = self._init_fingerprint()
         try:
             r = self.db.execute("SELECT value FROM meta WHERE key = 'init_fingerprint'").fetchone()
-            if r and r[0] == fp and self._schema_complete():
+            if (r and r[0] == fp and self._schema_complete()
+                    and migrations.current(self.db) == migrations.LATEST):     # a newer schema goes to migrate(), which refuses it
                 return
         except sqlite3.OperationalError:
             pass                                  # new database: no meta table yet
@@ -199,36 +203,19 @@ class Store:
         self.db.commit()
 
     def _init_full(self) -> None:
+        # schema changes are numbered migrations in fundus/migrations.py (PRAGMA user_version), run once after a backup.
+        # user_version current but the schema check failing: the database was rolled back or repaired by hand – run all
+        # migrations again (they are idempotent) to bring the schema back.
+        if migrations.current(self.db) == migrations.LATEST and not self._schema_complete():
+            print("Fundus: Schema unvollständig trotz aktueller Version – Migrationen laufen erneut (mit Sicherung)",
+                  file=sys.stderr)
+            self.db.execute("PRAGMA user_version = 0")
+            self.db.commit()
+        self.migration = migrations.migrate(self.db, self.path)
+        # safety net for parallel branches: a table added to schema.sql without its own migration still appears
+        # (CREATE … IF NOT EXISTS, idempotent, cheap). New COLUMNS always need a migration.
         self.db.executescript((Path(__file__).parent / "schema.sql").read_text())
-        if "merged" not in [r[1] for r in self.db.execute("PRAGMA table_info(origin)")]:
-            self.db.execute("ALTER TABLE origin ADD COLUMN merged INTEGER NOT NULL DEFAULT 0")
-        cols = [r[1] for r in self.db.execute("PRAGMA table_info(review)")]
-        for col in ("gemini_model", "gemini_report", "remote_secret", "remote_state"):
-            if col not in cols:
-                self.db.execute(f"ALTER TABLE review ADD COLUMN {col} TEXT")
-        if "finished_at" not in [r[1] for r in self.db.execute("PRAGMA table_info(review_access)")]:
-            self.db.execute("ALTER TABLE review_access ADD COLUMN finished_at TEXT")
-        if "completed_at" not in [r[1] for r in self.db.execute("PRAGMA table_info(review)")]:
-            self.db.execute("ALTER TABLE review ADD COLUMN completed_at TEXT")
-        ic = [r[1] for r in self.db.execute("PRAGMA table_info(item_check)")]
-        if "exhibit_id" not in ic:
-            self.db.execute("ALTER TABLE item_check ADD COLUMN exhibit_id INTEGER")
-        if "aspect" not in ic:
-            self.db.execute("ALTER TABLE item_check ADD COLUMN aspect TEXT NOT NULL DEFAULT 'usage'")
-        if "weight" not in [r[1] for r in self.db.execute("PRAGMA table_info(feedback)")]:
-            self.db.execute("ALTER TABLE feedback ADD COLUMN weight TEXT")
-        if "remote_state" not in [r[1] for r in self.db.execute("PRAGMA table_info(feedback)")]:
-            self.db.execute("ALTER TABLE feedback ADD COLUMN remote_state TEXT")
-        self._migrate_exhibits()
-        self._migrate_exhibit_sets()
-        # column counts of dataset tables, cached from the profiles once (catalog without parsing 190 MB of JSON)
-        self.db.execute("UPDATE dataset_file SET columns_n = coalesce(json_array_length(profile, '$.columns'), 0) "
-                        "WHERE role = 'table' AND columns_n IS NULL AND profile IS NOT NULL AND json_valid(profile)")
-        # covering index for the dataset catalog (fundus.dataset_catalog.FILE_COLS): no profile blobs read
-        self.db.execute("CREATE INDEX IF NOT EXISTS ix_dataset_file_catalog ON dataset_file(dataset_id, version, role, rows, "
-                        "columns_n, bytes, sha, ext, parquet_sha, verified_at, verified_ok, name, table_name)")
-        self.db.execute("CREATE INDEX IF NOT EXISTS ix_exhibit_global ON exhibit(global_id)")   # after the column migration
-        self._migrate_entity_link()
+        # seed data is not a migration (idempotent, runs with every full init)
         if not self.db.execute("SELECT 1 FROM vocab LIMIT 1").fetchone():
             for facet, rows in vocab.SEED.items():
                 self.db.executemany("INSERT OR IGNORE INTO vocab(facet, value, parent, label, description) VALUES (?,?,?,?,?)",
@@ -240,144 +227,9 @@ class Store:
         self.db.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)", (SCHEMA_VERSION,))
         self.db.commit()
 
-    # Columns added to the exhibit tables after their first release (additive migrations: name -> SQL type/default).
-    EXHIBIT_COLUMNS: dict[str, dict[str, str]] = {
-        # per-slide override of the sharing: NULL = follow project/global, 'shared' = all projects, 'project' = own project
-        "exhibit": {"sharing": "TEXT CHECK (sharing IN ('shared','project'))",
-                    # archive (fundus.archive): findable everywhere, not listed in its project/set
-                    "archived_at": "TEXT", "archived_by": "TEXT",
-                    # favourites (fundus.favorites, 1 Nov 2026): marked by Falk in the portal or by a session via MCP
-                    "favorite_at": "TEXT", "favorite_by": "TEXT",
-                    # world-unique id for slide packages (fundus.package, Nov 2026): uuid4, assigned on first export
-                    "global_id": "TEXT"},
-        "exhibit_version": {},
-        # journal / container title of an article (from Crossref by DOI), separate from the publishing house (31 Oct 2026)
-        "document": {"journal": "TEXT"},
-        # media archive: videos next to photos (28 Oct 2026)
-        # update reminders for datasets (31 Oct 2026)
-        "dataset": {"frequency": "TEXT CHECK (frequency IN ('annual','semiannual','quarterly','monthly','irregular','once'))",
-                    "next_expected": "TEXT", "update_hint": "TEXT", "last_checked": "TEXT",
-                    # linked data (1 Nov 2026): crosswalk datasets, column code systems, tables across versions
-                    "kind": "TEXT NOT NULL DEFAULT 'data' CHECK (kind IN ('data','crosswalk'))", "crosswalk": "TEXT",
-                    "code_systems": "TEXT",
-                    "table_scope": "TEXT NOT NULL DEFAULT 'version' CHECK (table_scope IN ('version','merged'))",
-                    # catalog & archive (3 Nov 2026): lifecycle, reference datasets, provenance
-                    "lifecycle": "TEXT NOT NULL DEFAULT 'active' CHECK (lifecycle IN ('active','superseded','withdrawn'))",
-                    "superseded_by": "INTEGER", "lifecycle_note": "TEXT", "lifecycle_at": "TEXT",
-                    "holding": "TEXT NOT NULL DEFAULT 'stored' CHECK (holding IN ('stored','reference'))",
-                    "retrieved_at": "TEXT", "script": "TEXT",
-                    # texts with versions (3 Nov 2026, fundus.dataset_texts): a dataset is a text when act_type is set.
-                    # Not a new value of `kind`: widening that CHECK would mean rebuilding the dataset table (four tables
-                    # reference it); an added column is a plain ALTER TABLE.
-                    "identifier": "TEXT", "jurisdiction": "TEXT",
-                    "act_type": "TEXT CHECK (act_type IN ('law','regulation','directive','ordinance','guideline','standard',"
-                                "'terms','policy','other'))",
-                    "issuer": "TEXT"},
-        # validity of a text's versions (3 Nov 2026)
-        "dataset_version": {"valid_from": "TEXT", "valid_to": "TEXT", "version_label": "TEXT", "published_at": "TEXT",
-                            "source_url": "TEXT"},
-        # column count cache and fixity of dataset files (3 Nov 2026)
-        "dataset_file": {"columns_n": "INTEGER", "verified_at": "TEXT", "verified_ok": "INTEGER"},
-        # research registry (3 Nov 2026): an identical result is marked, never deleted
-        "hypothesis_result": {"duplicate_of": "INTEGER"},
-        "photo": {"media": "TEXT NOT NULL DEFAULT 'photo' CHECK (media IN ('photo','video'))", "duration": "REAL", "fps": "REAL",
-                  "audio": "TEXT NOT NULL DEFAULT 'none' CHECK (audio IN ('none','ambient','speech','unknown'))"}}
-
-    def _migrate_exhibits(self) -> None:
-        for table, cols in self.EXHIBIT_COLUMNS.items():
-            have = {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
-            for name, decl in cols.items():
-                if name not in have:
-                    self.db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
-
-    DEFAULT_SET = ("main", "Hauptfoliensatz")   # slug, title of the default slide set every project gets
-
-    def _migrate_exhibit_sets(self) -> None:
-        """Slide sets: identity of an exhibit becomes project + set + slug. Databases created before get one default set
-        per project (slug 'main', folder ''), all exhibits go into it, and the exhibit table is rebuilt with set_id NOT
-        NULL and UNIQUE(project, set_id, slug) – ids, all columns and all rows pointing at exhibits stay as they are.
-        One short transaction (BEGIN IMMEDIATE, other writers wait); foreign keys are off during the rebuild only so that
-        dropping the old table does not cascade into versions/decks/links (the SQLite table-rebuild procedure)."""
-        if "set_id" in {r[1] for r in self.db.execute("PRAGMA table_info(exhibit)")}:
-            self.db.execute("CREATE INDEX IF NOT EXISTS ix_exhibit_set ON exhibit(set_id)")
-            return
-        m = re.search(r"CREATE TABLE IF NOT EXISTS exhibit \((.*?)\n\);",
-                      (Path(__file__).parent / "schema.sql").read_text(), re.S)
-        if not m or "set_id" not in m.group(1):
-            raise RuntimeError("schema.sql: exhibit table definition with set_id not found")
-        ddl = "CREATE TABLE exhibit_new (" + m.group(1) + "\n)"
-        self.db.commit()
-        self.db.execute("PRAGMA foreign_keys = OFF")
-        try:
-            self.db.execute("BEGIN IMMEDIATE")
-            try:
-                if "set_id" not in {r[1] for r in self.db.execute("PRAGMA table_info(exhibit)")}:   # nobody else did it
-                    self._rebuild_exhibit_with_sets(ddl)
-                self.db.execute("CREATE INDEX IF NOT EXISTS ix_exhibit_set ON exhibit(set_id)")
-                self.db.commit()
-            except Exception:
-                self.db.rollback()
-                raise
-        finally:
-            self.db.execute("PRAGMA foreign_keys = ON")
-
-    def _rebuild_exhibit_with_sets(self, ddl: str) -> None:
-        now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-        slug_, title = self.DEFAULT_SET
-        before = self.db.execute("SELECT count(*), coalesce(sum(id), 0) FROM exhibit").fetchone()
-        projects = [r[0] for r in self.db.execute("SELECT DISTINCT project FROM exhibit ORDER BY project")]
-        for p in projects:
-            self.db.execute("INSERT OR IGNORE INTO exhibit_set(project, slug, title, is_default, created_at, updated_at) "
-                            "VALUES (?, ?, ?, 1, ?, ?)", (p, slug_, title, now, now))
-            sid = self.db.execute("SELECT id FROM exhibit_set WHERE project = ? AND is_default = 1", (p,)).fetchone()[0]
-            self.db.execute("INSERT OR IGNORE INTO exhibit_set_folder(set_id, project, folder) VALUES (?, ?, '')", (sid, p))
-        self.db.execute("DROP TABLE IF EXISTS exhibit_new")
-        self.db.execute(ddl)
-        old_cols = [r[1] for r in self.db.execute("PRAGMA table_info(exhibit)")]
-        new_cols = {r[1] for r in self.db.execute("PRAGMA table_info(exhibit_new)")}
-        missing = [c for c in old_cols if c not in new_cols]
-        if missing:
-            raise RuntimeError(f"exhibit columns {missing} are not in schema.sql – add them before migrating")
-        cols = ", ".join(old_cols)
-        self.db.execute(f"INSERT INTO exhibit_new({cols}, set_id) SELECT {cols}, (SELECT s.id FROM exhibit_set s WHERE "
-                        f"s.project = exhibit.project AND s.is_default = 1) FROM exhibit")
-        after = self.db.execute("SELECT count(*), coalesce(sum(id), 0) FROM exhibit_new").fetchone()
-        if tuple(after) != tuple(before):
-            raise RuntimeError(f"exhibit rebuild lost rows: {tuple(before)} -> {tuple(after)}")
-        self.db.execute("DROP TABLE exhibit")
-        self.db.execute("ALTER TABLE exhibit_new RENAME TO exhibit")
-        for t in ("exhibit", "exhibit_version", "exhibit_deck", "exhibit_link", "exhibit_set_folder"):
-            bad = self.db.execute(f"PRAGMA foreign_key_check({t})").fetchall()
-            if bad:
-                raise RuntimeError(f"foreign key check failed after the exhibit rebuild ({t}: {len(bad)} rows)")
-        self.db.execute("INSERT INTO changelog(item_kind, item_id, action, detail, actor) VALUES ('exhibit_set', '*', "
-                        "'migrate', ?, 'migration')", (json.dumps({"default_sets": projects, "exhibits": before[0]}),))
-        self._columns.pop("exhibit", None)
-
-    def _migrate_entity_link(self) -> None:
-        """entity_link may link exhibits (slides) too: widen the item_kind CHECK of databases created before (table rebuild,
-        one transaction; other connections simply see the new schema)."""
-        r = self.db.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'entity_link'").fetchone()
-        if not r or "'exhibit'" in r[0]:
-            return
-        self.db.commit()
-        self.db.execute("BEGIN IMMEDIATE")
-        try:
-            sql = self.db.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'entity_link'").fetchone()[0]
-            if "'exhibit'" not in sql:
-                new = sql.replace("'fact','series')", "'fact','series','exhibit')", 1)
-                new = re.sub(r"CREATE TABLE\s+\"?entity_link\"?", "CREATE TABLE entity_link_new", new, count=1)
-                if "'exhibit'" not in new:
-                    raise RuntimeError("unexpected entity_link schema – cannot add 'exhibit'")
-                self.db.execute(new)
-                self.db.execute("INSERT INTO entity_link_new SELECT * FROM entity_link")
-                self.db.execute("DROP TABLE entity_link")
-                self.db.execute("ALTER TABLE entity_link_new RENAME TO entity_link")
-                self.db.execute("CREATE INDEX IF NOT EXISTS ix_entity_link_item ON entity_link(item_kind, item_id)")
-            self.db.commit()
-        except Exception:
-            self.db.rollback()
-            raise
+    # Additive column and set migrations live in fundus/migrations.py; other code reads these names on Store.
+    EXHIBIT_COLUMNS: dict[str, dict[str, str]] = migrations.EXHIBIT_COLUMNS
+    DEFAULT_SET = migrations.DEFAULT_SET
 
     def columns(self, table: str) -> list[str]:
         if table not in self._columns:
@@ -489,6 +341,10 @@ class Store:
             # another precision like 2023 / 2023-05); an undated request takes the page's undated document.
             # Otherwise a new document. Documents of one page stay linked through url_key.
             cands = self.db.execute("SELECT * FROM document WHERE url_key = ? ORDER BY id", (key,)).fetchall()
+            if "/" not in key and "?" not in key:
+                # a bare host (portal or home page, e.g. data-explorer.oecd.org) says nothing about the document:
+                # only the same title counts as the same document
+                cands = [c for c in cands if (c["title"] or "").strip().lower() == (title or "").strip().lower()]
             undated = next((c for c in cands if not c["published"]), None)
             if pub:
                 row = next((c for c in cands if c["published"] == pub), None) or \
@@ -926,6 +782,92 @@ class Store:
             return None
         r = self.db.execute(f"SELECT id FROM {kind} WHERE ident = ? LIMIT 1", (key,)).fetchone()
         return r[0] if r else None
+
+    # Text that names an item, compared punctuation- and case-insensitively for the write-time duplicate check (0.3);
+    # the same keys as the clean-up's 'same text of the same source' (fundus/cleanup.py TEXT_KEY).
+    TWIN_TEXT = {"quote": ("text", "speaker"), "practice": ("organisation", "what"), "fact": ("kind", "title"),
+                 "forecast": ("statement",), "study": ("finding",)}
+
+    def _source_docs(self, document_id) -> list[int]:
+        """The document and every other document of the same source: same normalised URL (and same edition date or
+        undated) or the same DOI."""
+        d = self.db.execute("SELECT id, url_key, doi, published FROM document WHERE id = ?", (document_id,)).fetchone()
+        if d is None:
+            return []
+        ids = {d["id"]}
+        if d["url_key"]:
+            ids |= {r[0] for r in self.db.execute(
+                "SELECT id FROM document WHERE url_key = ? AND (coalesce(published, '') = coalesce(?, '') "
+                "OR published IS NULL OR ? IS NULL)", (d["url_key"], d["published"], d["published"]))}
+        if d["doi"]:
+            ids |= {r[0] for r in self.db.execute("SELECT id FROM document WHERE lower(doi) = lower(?)", (d["doi"],))}
+        return sorted(ids)
+
+    def find_twin(self, kind: str, fields: dict) -> int | None:
+        """An existing item that is the same piece of evidence as `fields` although not byte-identical (checked before an
+        MCP write inserts; 18–29 % of session writes were merged or corrected within 48 h before 0.3):
+        * exact natural identity (ident) – as Store.add;
+        * observations: same source (document, same URL or DOI), period, value, unit, geo, category and visibility, one
+          metric wording contained in the other without a distinguishing word or number (Store.dedupe's rule), not two
+          different series;
+        * other kinds: the same text (TWIN_TEXT, case/punctuation folded) from the same source and visibility.
+        Returns the id or None."""
+        if kind not in ITEM_KINDS:
+            return None
+        data = {k: v for k, v in fields.items() if v is not None and v != ""}
+        if data.get("unit"):
+            data["unit"] = normalise_unit(data["unit"])
+        if data.get("geo"):
+            data["geo"] = canonical_geo(data["geo"])
+        found = self._find_identical(kind, data)
+        if found is not None:
+            return found
+        vis = data.get("visibility") or "public"
+        docs = self._source_docs(data["document_id"]) if data.get("document_id") else []
+        fold = lambda t: re.sub(r"[^\w]+", " ", str(t or "").casefold()).strip()      # noqa: E731
+        if kind == "observation":
+            if not docs or (data.get("value") is None and not data.get("value_text")):
+                return None
+            toks = lambda t: set(re.findall(r"[a-z0-9]+", (t or "").lower())) - self._STOP   # noqa: E731
+            marks = ",".join("?" * len(docs))
+            rows = self.db.execute(
+                f"SELECT * FROM observation WHERE document_id IN ({marks}) AND coalesce(period, '') = ? "
+                f"AND visibility = ? ORDER BY id", [*docs, data.get("period") or "", vis]).fetchall()
+            a = toks(data.get("metric"))
+            for r in rows:
+                if data.get("value") is not None:
+                    if r["value"] is None or abs(float(r["value"]) - float(data["value"])) > 1e-9:
+                        continue
+                elif fold(r["value_text"]) != fold(data.get("value_text")):
+                    continue
+                if (r["unit"] or "") != (data.get("unit") or "") or (r["geo"] or "").lower() != (data.get("geo") or "").lower():
+                    continue
+                if fold(r["category"]) != fold(data.get("category")):
+                    continue
+                if r["series_id"] and data.get("series_id") and r["series_id"] != data["series_id"]:
+                    continue
+                b = toks(r["metric"])
+                if (a ^ b) & self._DISCRIMINATORS or any(t.isdigit() for t in a ^ b):
+                    continue
+                if fold(r["metric"]) == fold(data.get("metric")) or ((a <= b or b <= a) and len(a & b) / max(1, len(a | b)) >= 0.5):
+                    return r["id"]
+            return None
+        cols = self.TWIN_TEXT.get(kind)
+        if not cols:
+            return None
+        key = [fold(data.get(c)) for c in cols]
+        if not key[0]:
+            return None
+        where, args = ["visibility = ?"], [vis]
+        if docs:
+            where.append(f"document_id IN ({','.join('?' * len(docs))})")
+            args += docs
+        elif kind != "quote":            # without a source only a quote (text + speaker) identifies itself
+            return None
+        for r in self.db.execute(f"SELECT * FROM {kind} WHERE {' AND '.join(where)} ORDER BY id", args):
+            if [fold(r[c]) for c in cols] == key:
+                return r["id"]
+        return None
 
     def stats(self) -> dict:
         out = {t: self.db.execute(f"SELECT count(*) FROM {t}").fetchone()[0]

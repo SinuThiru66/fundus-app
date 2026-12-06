@@ -41,11 +41,13 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
+import fundus.log
 from fundus import config as _config, llm as _llmcfg
 from fundus.store import Store, slug as _slug
 
+log = fundus.log.get(__name__)
+
 PUBLIC_URL = _config.public_url()   # $FUNDUS_PUBLIC_URL, config file, the running server, else http://127.0.0.1:8010
-LLM_MODEL = _llmcfg.settings()["model_vision"]   # llm_model_vision in fundus.config (FUNDUS_PHOTO_MODEL still works)
 LLM_TIMEOUT = 300
 LLM_IMAGE_EDGE = 1024           # long edge of the JPEG sent to the LLM
 MAX_FILE_BYTES = 300 * 1024 * 1024
@@ -210,7 +212,7 @@ def _open(path: Path, data: bytes):
             with Image.open(io.BytesIO(data)) as probe:
                 exif = probe.getexif()
         except Exception:
-            pass
+            log.debug("no EXIF readable from the RAW file", exc_info=True)
         return Image.fromarray(rgb), exif
     if ext in ("heic", "heif") and not _heif_ready:
         import pillow_heif
@@ -236,6 +238,7 @@ def _exif_info(exif) -> dict:
     try:
         sub = exif.get_ifd(0x8769)
     except Exception:
+        log.debug("EXIF sub-IFD unreadable", exc_info=True)
         sub = {}
     when = sub.get(36867) or sub.get(36868) or exif.get(306)
     if when:
@@ -286,9 +289,17 @@ def orientation(w: int, h: int) -> str:
     return "square" if 0.95 <= r <= 1.05 else ("landscape" if r > 1 else "portrait")
 
 
-# ------------------------------------------------------------------ groups
+# ------------------------------------------------------------------ groups and folders
+# A survey is one field study / import (flat). Albums are the folders of the Mediathek (3 Dec 2026): they nest through
+# parent_id, a photo can lie in several folders (no home folder), deleting a folder never deletes photos. Folders received
+# over Fundus Cloud (received_from set) are writable copies (0.3.5): the recipient may add, edit and use them; the sender's
+# packages still follow the share and never overwrite own placements (fundus.media_share).
+GROUP_KINDS = ("survey", "album")
+
+
 def group_id(store: Store, ref: str | int | None, kind: str = "survey", create: dict | None = None) -> int | None:
-    """Group by id or slug or title; with create={title, project, period, place, description} it is created if missing."""
+    """Group by id or slug or title – for folders also a path 'Institut/Mitarbeitende'; with create={title, project, period,
+    place, description} it is created if missing (for a folder path: every missing folder along the path)."""
     if ref in (None, ""):
         return None
     if isinstance(ref, int) or str(ref).isdigit():
@@ -296,8 +307,13 @@ def group_id(store: Store, ref: str | int | None, kind: str = "survey", create: 
         if not row:
             raise LookupError(f"photo group {ref} not found")
         return row[0]
+    if kind == "album" and "/" in str(ref).strip("/"):
+        return folder_path_id(store, str(ref), create=create is not None)
     s = _slug(str(ref))
-    row = store.db.execute("SELECT id FROM photo_group WHERE slug = ? OR title = ?", (s, str(ref))).fetchone()
+    # when creating, only a group of the same kind counts (a folder named like a survey is a new folder)
+    row = store.db.execute("SELECT id FROM photo_group WHERE (slug = ? OR title = ?)" + (" AND kind = ?" if create is not None else
+                           " AND ? IS NOT NULL") + " ORDER BY (kind = ?) DESC, (parent_id IS NULL) DESC, id LIMIT 1",
+                           (s, str(ref), kind, kind)).fetchone()
     if row:
         return row[0]
     if create is None:
@@ -305,27 +321,120 @@ def group_id(store: Store, ref: str | int | None, kind: str = "survey", create: 
     return create_group(store, kind, str(ref), **create)["id"]
 
 
+def folder_path_id(store: Store, path: str, create: bool = False) -> int:
+    """Folder by path of titles ('Institut/Mitarbeitende'), created along the way with create=True."""
+    parent = None
+    for part in [x.strip() for x in str(path).split("/") if x.strip()]:
+        row = store.db.execute("SELECT id FROM photo_group WHERE kind = 'album' AND title = ? AND "
+                               + ("parent_id IS NULL" if parent is None else "parent_id = ?") + " ORDER BY id LIMIT 1",
+                               (part,) if parent is None else (part, parent)).fetchone()
+        if row:
+            parent = row[0]
+        elif create:
+            parent = create_group(store, "album", part, parent_id=parent)["id"]
+        else:
+            raise LookupError(f"folder '{path}' not found (missing: '{part}')")
+    if parent is None:
+        raise ValueError("empty folder path")
+    return parent
+
+
+def _group(store: Store, gid: int):
+    row = store.db.execute("SELECT * FROM photo_group WHERE id = ?", (int(gid),)).fetchone()
+    if not row:
+        raise LookupError(f"photo group {gid} not found")
+    return row
+
+
+def _writable(store: Store, gid: int):
+    """The folder row – a received folder is writable (0.3.5): the recipient may add, edit and use it."""
+    return _group(store, gid)
+
+
+def _team_of(store: Store, gid: int):
+    """Team id of a folder (fundus.team_media) or None; a database without team tables still works."""
+    try:
+        from fundus import team_media
+        return team_media.team_of_folder(store, gid)
+    except Exception:
+        return None
+
+
+def subtree_ids(store: Store, gid: int) -> list[int]:
+    """The folder and all folders below it."""
+    return [r[0] for r in store.db.execute(
+        "WITH RECURSIVE t(id) AS (SELECT ? UNION SELECT g.id FROM photo_group g JOIN t ON g.parent_id = t.id) SELECT id FROM t",
+        (int(gid),))]
+
+
+def folder_path(store: Store, gid: int) -> list[dict]:
+    """Breadcrumb from the top folder down to this one: [{id, title}]."""
+    out, seen, cur = [], set(), int(gid)
+    while cur and cur not in seen:
+        seen.add(cur)
+        r = store.db.execute("SELECT id, title, parent_id FROM photo_group WHERE id = ?", (cur,)).fetchone()
+        if not r:
+            break
+        out.append({"id": r["id"], "title": r["title"]})
+        cur = r["parent_id"]
+    return out[::-1]
+
+
 def create_group(store: Store, kind: str, title: str, project: str | None = None, period: str | None = None,
-                 place: str | None = None, description: str | None = None) -> dict:
-    if kind not in ("survey", "album"):
-        raise ValueError("kind must be 'survey' (field study / import) or 'album'")
+                 place: str | None = None, description: str | None = None, parent_id: int | None = None,
+                 _received: dict | None = None) -> dict:
+    """New survey or folder (kind 'album'); parent_id nests a folder below another one."""
+    if kind not in GROUP_KINDS:
+        raise ValueError("kind must be 'survey' (field study / import) or 'album' (folder)")
     title = (title or "").strip()
     if not title:
         raise ValueError("a group needs a title")
+    if parent_id not in (None, ""):
+        if kind != "album":
+            raise ValueError("only folders (albums) can be nested")
+        par = _group(store, int(parent_id)) if _received else _writable(store, int(parent_id))
+        if par["kind"] != "album":
+            raise ValueError("a folder can only lie inside another folder, not in a survey")
+        parent_id = par["id"]
+    else:
+        parent_id = None
     base = _slug(title) or kind
     s, n = base, 2
     while store.db.execute("SELECT 1 FROM photo_group WHERE slug = ?", (s,)).fetchone():
         s, n = f"{base}-{n}", n + 1
-    cur = store.db.execute("INSERT INTO photo_group(kind, slug, title, project, period, place, description) VALUES (?,?,?,?,?,?,?)",
-                           (kind, s, title, project, period, place, description))
-    store.db.commit()
-    return {"id": cur.lastrowid, "slug": s, "kind": kind, "title": title}
+    rc = _received or {}
+    cur = store.db.execute("INSERT INTO photo_group(kind, slug, title, project, period, place, description, parent_id, share_gid, "
+                           "received_from, received_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                           (kind, s, title, project, period, place, description, parent_id, rc.get("share_gid"),
+                            rc.get("received_from"), rc.get("received_at")))
+    if not _received:                       # received folders are created inside the receive transaction
+        store.db.commit()
+    return {"id": cur.lastrowid, "slug": s, "kind": kind, "title": title, "parent_id": parent_id}
 
 
 def update_group(store: Store, gid: int, **changes) -> dict:
-    allowed = {k: v for k, v in changes.items() if k in ("title", "project", "period", "place", "description", "kind")}
-    if "kind" in allowed and allowed["kind"] not in ("survey", "album"):
+    """Rename or describe a group; parent_id moves a folder (None/'' = top level). Cycles are refused."""
+    row = _writable(store, gid)
+    allowed = {k: v for k, v in changes.items() if k in ("title", "project", "period", "place", "description", "kind", "parent_id")}
+    if "kind" in allowed and allowed["kind"] not in GROUP_KINDS:
         raise ValueError("kind must be survey or album")
+    if "title" in allowed and not (allowed["title"] or "").strip():
+        raise ValueError("a group needs a title")
+    if "parent_id" in allowed:
+        par = allowed["parent_id"]
+        if par in (None, "", 0, "0"):
+            allowed["parent_id"] = None
+        else:
+            if (allowed.get("kind") or row["kind"]) != "album":
+                raise ValueError("only folders (albums) can be nested")
+            p = _writable(store, int(par))
+            if p["kind"] != "album":
+                raise ValueError("a folder can only lie inside another folder")
+            if p["id"] in subtree_ids(store, row["id"]):
+                raise ValueError("a folder cannot be moved into itself or one of its subfolders")
+            allowed["parent_id"] = p["id"]
+    if allowed.get("kind") == "survey" and store.db.execute("SELECT 1 FROM photo_group WHERE parent_id = ?", (row["id"],)).fetchone():
+        raise ValueError("a folder with subfolders cannot become a survey")
     if allowed:
         store.db.execute(f"UPDATE photo_group SET {', '.join(f'{k} = ?' for k in allowed)} WHERE id = ?", (*allowed.values(), gid))
         store.db.commit()
@@ -333,34 +442,80 @@ def update_group(store: Store, gid: int, **changes) -> dict:
 
 
 def delete_group(store: Store, gid: int) -> dict:
-    """Removes the group, never the photos."""
-    n = store.db.execute("DELETE FROM photo_group WHERE id = ?", (gid,)).rowcount
-    store.db.commit()
-    return {"deleted": n}
+    """Removes the group – a folder together with its subfolders –, never the photos. A received folder: the recipient
+    leaves the share (later packages are still picked up but no longer filed)."""
+    row = _group(store, gid)
+    ids = subtree_ids(store, row["id"])
+    with store.db:
+        store.db.execute(f"UPDATE media_received_share SET state = 'left', group_id = NULL WHERE group_id IN ({','.join('?' * len(ids))})", ids)
+        n = store.db.execute(f"DELETE FROM photo_group WHERE id IN ({','.join('?' * len(ids))})", ids).rowcount
+    return {"deleted": n, "folders": ids}
 
 
 def add_to_group(store: Store, gid: int, ids: list[int]) -> dict:
+    _writable(store, gid)
     store.db.executemany("INSERT OR IGNORE INTO photo_group_item(group_id, photo_id) VALUES (?, ?)", [(gid, int(i)) for i in ids])
     store.db.commit()
     return {"group": gid, "added": len(ids)}
 
 
+def move_to_group(store: Store, src: int, dst: int, ids: list[int]) -> dict:
+    """Move photos from one folder to another (add to dst, take out of src)."""
+    add_to_group(store, dst, ids)
+    remove_from_group(store, src, ids)
+    return {"from": src, "to": dst, "moved": len(ids)}
+
+
 def remove_from_group(store: Store, gid: int, ids: list[int]) -> dict:
+    _writable(store, gid)
     store.db.executemany("DELETE FROM photo_group_item WHERE group_id = ? AND photo_id = ?", [(gid, int(i)) for i in ids])
     store.db.commit()
     return {"group": gid, "removed": len(ids)}
 
 
 def groups(store: Store, gid: int | None = None) -> list[dict]:
+    """Surveys and folders with counts: n (directly inside), n_total (with subfolders), removed (received folders: entries
+    the sender removed), shared (active Fundus Cloud shares of this folder), received_from, team (the team this folder is
+    bound to, 0.3.5). Read-only is gone: received folders are writable copies (0.3.5)."""
     q = ("SELECT g.*, (SELECT COUNT(*) FROM photo_group_item i JOIN photo p ON p.id = i.photo_id "
-         "WHERE i.group_id = g.id AND p.removed_at IS NULL) AS n, "
+         "WHERE i.group_id = g.id AND p.removed_at IS NULL AND i.removed_by_sender_at IS NULL) AS n, "
+         "(SELECT COUNT(*) FROM photo_group_item i WHERE i.group_id = g.id AND i.removed_by_sender_at IS NOT NULL) AS n_removed, "
          "(SELECT p.sha FROM photo_group_item i JOIN photo p ON p.id = i.photo_id WHERE i.group_id = g.id AND p.removed_at IS NULL "
-         "ORDER BY p.taken_at LIMIT 1) AS cover FROM photo_group g")
-    rows = store.db.execute(q + (" WHERE g.id = ?" if gid else " ORDER BY g.kind DESC, g.title"), (gid,) if gid else ()).fetchall()
+         "AND i.removed_by_sender_at IS NULL ORDER BY p.taken_at LIMIT 1) AS cover FROM photo_group g")
+    rows = store.db.execute(q + (" WHERE g.id = ?" if gid else " ORDER BY g.kind DESC, g.title COLLATE NOCASE"),
+                            (gid,) if gid else ()).fetchall()
     if gid and not rows:
         raise LookupError(f"photo group {gid} not found")
-    return [{**{k: r[k] for k in ("id", "kind", "slug", "title", "project", "period", "place", "description", "n")},
+    shares: dict[int, list] = {}
+    for r in store.db.execute("SELECT id, group_id, recipients, purpose, last_sent_at, last_error FROM media_share WHERE state = 'active'"):
+        shares.setdefault(r["group_id"], []).append({"id": r["id"], "recipients": json.loads(r["recipients"] or "[]"),
+                                                    "purpose": r["purpose"], "last_sent_at": r["last_sent_at"],
+                                                    "last_error": r["last_error"]})
+    # totals with subfolders: distinct photos in the subtree
+    totals: dict[int, int] = {}
+    if any(r["kind"] == "album" for r in rows):
+        for r in store.db.execute(
+                "WITH RECURSIVE t(root, id) AS (SELECT id, id FROM photo_group WHERE kind = 'album' "
+                "UNION ALL SELECT t.root, g.id FROM photo_group g JOIN t ON g.parent_id = t.id) "
+                "SELECT t.root, COUNT(DISTINCT i.photo_id) FROM t JOIN photo_group_item i ON i.group_id = t.id "
+                "JOIN photo p ON p.id = i.photo_id WHERE p.removed_at IS NULL AND i.removed_by_sender_at IS NULL GROUP BY t.root"):
+            totals[r[0]] = r[1]
+    return [{**{k: r[k] for k in ("id", "kind", "slug", "title", "project", "period", "place", "description", "n", "parent_id",
+                                   "received_from", "received_at")},
+             "n_total": totals.get(r["id"], r["n"]), "n_removed": r["n_removed"], "readonly": False,
+             "shared": shares.get(r["id"], []),
+             "team": _team_of(store, r["id"]),
              "cover_url": url(r["cover"], "thumb") if r["cover"] else None} for r in rows]
+
+
+def folder_tree(store: Store) -> list[dict]:
+    """Folders as a tree: [{id, title, n, n_total, readonly, shared, team, children: […]}] (top level sorted by title)."""
+    flat = [g for g in groups(store) if g["kind"] == "album"]
+    by = {g["id"]: {**g, "children": []} for g in flat}
+    roots = []
+    for g in by.values():
+        (by[g["parent_id"]]["children"] if g["parent_id"] in by else roots).append(g)
+    return roots
 
 
 # ------------------------------------------------------------------ import
@@ -401,6 +556,7 @@ def _expand(doc: Path, work: Path) -> list[tuple[Path, str]]:
                 if max(im.size) < MIN_EMBEDDED_EDGE:
                     continue
         except Exception:
+            log.debug("embedded image unreadable, skipped: %s", f.name, exc_info=True)
             if f.suffix.lower().lstrip(".") not in ("heic", "heif"):
                 continue
         if f.suffix.lower().lstrip(".") in IMAGE_EXT:
@@ -454,6 +610,8 @@ def import_paths(store: Store, paths: list[str | Path], survey: str | None = Non
         shots[key].setdefault("src", src)
     gid = group_id(store, survey, "survey", create={"project": project, "period": period, "place": place}) if survey else None
     aid = group_id(store, album, "album", create={"project": project}) if album else None
+    if aid:
+        _writable(store, aid)
     res = {"files": len(files), "imported": 0, "duplicates": 0, "failed": [], "ids": [], "survey": gid}
     for n, shot in enumerate(shots.values(), 1):
         main = shot.get("img") or shot.get("raw") or shot.get("video")   # a .mov next to a photo = Live Photo: the photo
@@ -503,7 +661,7 @@ def _import_one(store: Store, main: Path, raw: Path | None, **meta) -> tuple[int
             try:
                 info = {**_exif_info(_open(raw, rdata)[1]), **info}
             except Exception:
-                pass
+                log.debug("RAW EXIF retry failed, keeping the main EXIF", exc_info=True)
     _write(file_path(store, sha, f"orig.{ext}"), data)
     for size, edge in SIZES.items():
         _write(file_path(store, sha, f"{size}.jpg"), _jpeg(_resized(im, edge), 82 if size == "thumb" else 86))
@@ -825,6 +983,7 @@ def embed_pending(store: Store, embedder=None) -> int:
         if hasattr(emb, "check_capacity"):
             emb.check_capacity()
     except Exception:
+        log.debug("no embedding space available, nothing embedded", exc_info=True)
         return 0
     rows = store.db.execute("SELECT p.* FROM photo p LEFT JOIN photo_vec v ON v.photo_id = p.id "
                             "WHERE p.removed_at IS NULL AND p.status IN ('annotated','confirmed') AND v.photo_id IS NULL").fetchall()
@@ -833,16 +992,20 @@ def embed_pending(store: Store, embedder=None) -> int:
     tags = _tag_rows(store, [r["id"] for r in rows])
     texts = [photo_text(store, r, tags[r["id"]])[:2000] for r in rows]
     n = 0
+    embed_err = None
     for i in range(0, len(rows), 16):
         try:
             vecs = emb.embed_documents(texts[i:i + 16])
-        except Exception:
+        except Exception as e:      # the loop may hold thousands of photos: collect the first error, log once after it
+            embed_err = e
             break
         for r, t, v in zip(rows[i:i + 16], texts[i:i + 16], vecs):
             store.db.execute("INSERT OR REPLACE INTO photo_vec(photo_id, model, dim, text_hash, vec) VALUES (?,?,?,?,?)",
                              (r["id"], space.model, len(v), hashlib.sha1(t.encode()).hexdigest(), np.asarray(v, np.float32).tobytes()))
             n += 1
         store.db.commit()
+    if embed_err is not None:
+        log.warning("photo embedding stopped after %d of %d, first: %s", n, len(rows), embed_err, exc_info=True)
     return n
 
 
@@ -856,6 +1019,7 @@ def _semantic(store: Store, text: str, embedder=None) -> dict[int, float]:
     try:
         q = np.asarray((embedder or embed.embedder_for(space)).embed_query(text), np.float32)
     except Exception:
+        log.debug("semantic photo query failed, results stay unranked", exc_info=True)
         return {}
     m = np.stack([np.frombuffer(r["vec"], np.float32) for r in rows])
     if m.shape[1] != q.shape[0]:
@@ -907,7 +1071,7 @@ def _summary(store: Store, p, tags: list, detail: bool = False) -> dict:
            "height": p["height"], "orientation": p["orientation"], "people_count": p["people_count"], "faces": p["faces"],
            "consent": p["consent"], "usage": p["usage"], "cleared_for": clearance(p), "status": p["status"],
            "thumb_url": url(p["sha"], "thumb"), "view_url": url(p["sha"], "view"), "slide_url": url(p["sha"], "slide"),
-           "media": p["media"] or "photo",
+           "media": p["media"] or "photo", "received_from": p["received_from"],
            "tags": [{"dim": t["dim"], "value": t["value"], "label": label(t["dim"], t["value"]), "source": t["source"],
                      "state": t["state"]} for t in tags if detail or t["state"] != "rejected"]}
     if p["media"] == "video":
@@ -920,15 +1084,18 @@ def _summary(store: Store, p, tags: list, detail: bool = False) -> dict:
         out.update({"note": p["note"], "place": p["place"], "camera": p["camera"], "orig_name": p["orig_name"],
                     "source_path": p["source_path"], "caption_de": p["caption_de"], "alt_de": p["alt_de"],
                     "interpretation": p["interpretation"], "credit": p["credit"] or DEFAULT_CREDIT, "sharing": p["sharing"],
+                    "received_at": p["received_at"],
                     "annotation": ann, "annotated_at": p["annotated_at"], "error": p["error"], "imported_at": p["imported_at"],
                     "slide_path": str(file_path(store, p["sha"], "slide.jpg")),
                     **({"video_path": str(file_path(store, p["sha"], "video.mp4")), "fps": p["fps"],
                         "sheet_url": url(p["sha"], "sheet")} if p["media"] == "video" else {}),
                     "original_url": f"{PUBLIC_URL}/photos/{p['sha']}.orig.{p['ext']}",
                     "raw_url": f"{PUBLIC_URL}/photos/{p['raw_sha']}.orig.{p['raw_ext']}" if p["raw_sha"] else None,
-                    "groups": [dict(r) for r in store.db.execute(
-                        "SELECT g.id, g.kind, g.slug, g.title FROM photo_group g JOIN photo_group_item i ON i.group_id = g.id "
-                        "WHERE i.photo_id = ? ORDER BY g.kind DESC, g.title", (p["id"],))],
+                    "groups": [{**dict(r), "readonly": False, "removed_by_sender": bool(r["removed_by_sender_at"]),
+                                "team": _team_of(store, r["id"]),
+                                "path": " / ".join(x["title"] for x in folder_path(store, r["id"]))} for r in store.db.execute(
+                        "SELECT g.id, g.kind, g.slug, g.title, g.received_from, i.removed_by_sender_at FROM photo_group g "
+                        "JOIN photo_group_item i ON i.group_id = g.id WHERE i.photo_id = ? ORDER BY g.kind DESC, g.title", (p["id"],))],
                     "uses": [dict(r) for r in store.db.execute(
                         "SELECT u.exhibit_id, u.ref, u.project, u.used_at, e.title FROM photo_use u LEFT JOIN exhibit e "
                         "ON e.id = u.exhibit_id WHERE u.photo_id = ? ORDER BY u.used_at DESC", (p["id"],))],
@@ -963,8 +1130,10 @@ def _filter_sql(dims: dict | None, group: int | None, status: str | None, purpos
                      f"AND t.value IN ({','.join('?' * len(vals))}))")
         args += [d, *[_norm_value(v) for v in vals]]
     if group:
-        where.append("EXISTS (SELECT 1 FROM photo_group_item i WHERE i.photo_id = p.id AND i.group_id = ?)")
-        args.append(group)
+        ids = group if isinstance(group, (list, tuple)) else [group]
+        where.append("EXISTS (SELECT 1 FROM photo_group_item i WHERE i.photo_id = p.id AND i.removed_by_sender_at IS NULL "
+                     f"AND i.group_id IN ({','.join('?' * len(ids))}))")
+        args += list(ids)
     if status == "unconfirmed":
         where.append("p.status IN ('new','annotated','failed')")
     elif status:
@@ -989,12 +1158,16 @@ def _filter_sql(dims: dict | None, group: int | None, status: str | None, purpos
 def search(store: Store, text: str = "", dims: dict | None = None, purpose: str = "external", group: str | int | None = None,
            status: str | None = None, orientation: str | None = None, people: str | None = None, faces: str | None = None,
            min_width: int | None = None, limit: int = 24, offset: int = 0, sort: str | None = None,
-           semantic: bool = True, embedder=None, removed: bool = False, media: str | None = None) -> dict:
+           semantic: bool = True, embedder=None, removed: bool = False, media: str | None = None,
+           subfolders: bool = True) -> dict:
     """Find photos. text: own words (German or English) – matched against captions, interpretation, keywords, notes and
     groups, plus meaning (embedding) when available. dims: {dimension: [values]} (all dimensions must match, any value
-    within one). media: photo | video | all (default all). purpose: external | teaching | internal | all – only photos cleared for it. Returns total, photos,
+    within one). group: survey or folder (id, slug, title or folder path 'A/B'); a folder includes its subfolders
+    unless subfolders=False. media: photo | video | all (default all). purpose: external | teaching | internal | all – only photos cleared for it. Returns total, photos,
     facet counts, and how many more would match with a lower clearance (`hidden_by_rights`)."""
-    gid = group_id(store, group) if group not in (None, "") else None
+    gid = group_id(store, group, "album") if group not in (None, "") else None
+    if gid and subfolders:
+        gid = subtree_ids(store, gid)
     where, args = _filter_sql(dims, gid, status, purpose, orientation, people, faces, min_width, removed, media)
     rows = store.db.execute(f"SELECT p.* FROM photo p WHERE {where}", args).fetchall()
     ids = [r["id"] for r in rows]
@@ -1056,9 +1229,21 @@ def get(store: Store, ref) -> dict:
 
 
 EDITABLE = {"title", "note", "place", "taken_at", "credit", "consent", "usage", "faces", "sharing", "audio"}
+# How restrictive a rights value is (higher = narrower). Rights of photos received over Fundus Cloud may only be narrowed.
+RESTRICT = {"consent": {"yes": 0, "unknown": 1, "no": 2}, "usage": {"publication": 0, "teaching": 1, "internal": 2},
+            "faces": {"no": 0, "unknown": 1, "yes": 2}, "audio": {"none": 0, "ambient": 1, "unknown": 2, "speech": 2}}
 
 
-def update(store: Store, ref, changes: dict) -> dict:
+def narrower(field: str, a: str | None, b: str | None) -> str | None:
+    """The more restrictive of two rights values (None counts as absent)."""
+    if a is None or b is None:
+        return a if b is None else b
+    r = RESTRICT[field]
+    return a if r.get(a, 0) >= r.get(b, 0) else b
+
+
+def update(store: Store, ref, changes: dict, _sender: bool = False) -> dict:
+    """Edit own fields and rights. Photos received over Fundus Cloud: rights only narrower, credit stays."""
     p = _row(store, ref)
     ch = {k: (v.strip() if isinstance(v, str) else v) or None for k, v in changes.items() if k in EDITABLE}
     bad = set(changes) - EDITABLE
@@ -1070,6 +1255,13 @@ def update(store: Store, ref, changes: dict) -> dict:
         if k in ch:
             if ch[k] not in allowed:
                 raise ValueError(f"{k} must be one of {allowed}")
+    if p["received_from"] and not _sender:
+        wider = [k for k in RESTRICT if k in ch and ch[k] != p[k] and narrower(k, ch[k], p[k]) == p[k]]
+        if wider:
+            raise PermissionError(f"Rechte von {p['received_from']} (über Fundus Cloud erhalten) lassen sich nur einschränken, "
+                                  f"nicht erweitern: {', '.join(wider)}")
+        if "credit" in ch and ch["credit"] != p["credit"]:
+            raise PermissionError("Der Bildnachweis eines erhaltenen Bildes kommt vom Absender und bleibt.")
     if not ch:
         return get(store, p["id"])
     with store.db:
@@ -1166,6 +1358,7 @@ def record_use(store: Store, ref, exhibit: str | int | None = None, project: str
             from fundus import exhibits as ex
             eid = ex.get(store, str(exhibit), include_internal=True, script=False)["id"]
         except Exception:
+            log.debug("unknown exhibit reference kept as text", exc_info=True)
             eid = None
     store.db.execute("INSERT INTO photo_use(photo_id, exhibit_id, ref, project) VALUES (?, ?, ?, ?)",
                      (p["id"], eid, str(exhibit) if exhibit not in (None, "") else None, project))

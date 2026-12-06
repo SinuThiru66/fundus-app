@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fundus – Support</title>
+<meta name="description" content="Support for Fundus: GitHub issues, install guide and README, plus answers to the five most common questions.">
+<link rel="icon" href="img/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="site-header">
+  <div class="wrap">
+    <a class="brand" href="index.html" aria-label="Fundus – home">
+      <span class="brand-mark" aria-hidden="true">F</span>
+      <span class="brand-name">Fundus</span>
+    </a>
+    <button class="menu-btn" type="button" aria-expanded="false" aria-controls="site-nav" aria-label="Open menu">
+      <svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true" focusable="false"><path d="M3 5h14M3 10h14M3 15h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+    </button>
+    <nav class="site-nav" id="site-nav" aria-label="Main">
+      <a href="index.html">Home</a>
+      <a href="privacy.html">Privacy</a>
+      <a href="support.html" class="current" aria-current="page">Support</a>
+    </nav>
+  </div>
+</header>
+<main class="prose-wrap">
+  <div class="prose">
+    <div class="page-head">
+      <h1>Support</h1>
+      <p class="lede-sm">Found a bug or have a question? Open an issue – that is the fastest way to an answer.</p>
+    </div>
+    <div class="support-cards">
+      <a class="support-card" href="https://github.com/falkue/fundus-app/issues">
+        <strong>Issues</strong>
+        <span class="card-sub">Bugs, questions, ideas</span>
+      </a>
+      <a class="support-card" href="https://github.com/falkue/fundus-app/blob/main/INSTALL.md">
+        <strong>Install guide</strong>
+        <span class="card-sub">Core and extensions</span>
+      </a>
+      <a class="support-card" href="https://github.com/falkue/fundus-app#readme">
+        <strong>README</strong>
+        <span class="card-sub">How Fundus works</span>
+      </a>
+    </div>
+    <p class="contact-line">Or write to <a href="mailto:support@rowcoach.uk">support@rowcoach.uk</a>.</p>
+    <section class="faq">
+      <h2>Frequently asked</h2>
+      <div class="faq-item">
+        <h3>What do I need to run Fundus?</h3>
+        <p>Python 3.11 or newer on Linux, macOS or Windows. Chromium (via Playwright) only if you render slides with Fundus.</p>
+      </div>
+      <div class="faq-item">
+        <h3>Does it need the cloud?</h3>
+        <p>No. Fundus Cloud, Fundus Review and Gemini reviews are optional and off by default.</p>
+      </div>
+      <div class="faq-item">
+        <h3>Which AI assistants work with it?</h3>
+        <p>Any client that speaks the Model Context Protocol over HTTP – for example Claude Code, Claude Desktop or OpenCode.</p>
+      </div>
+      <div class="faq-item">
+        <h3>Where is my data?</h3>
+        <p>In a SQLite database and folders on your machine. Back it up with <code>fundus snapshot</code>.</p>
+      </div>
+      <div class="faq-item">
+        <h3>How do I update?</h3>
+        <p>Take a snapshot, stop the server, <code>git pull</code>, reinstall and start again – migrations run by themselves.</p>
+      </div>
+    </section>
+  </div>
+</main>
+<footer class="site-footer">
+  <div class="wrap">
+    <span class="credit">© 2026 Fundus contributors · MIT licence</span>
+    <nav aria-label="Footer">
+      <a href="privacy.html">Privacy</a>
+      <a href="support.html">Support</a>
+      <a href="imprint.html">Imprint</a>
+      <a href="https://github.com/falkue/fundus-app">Source</a>
+    </nav>
+  </div>
+</footer>
+<script src="menu.js" defer></script>
+</body>
+</html>
